@@ -2,6 +2,8 @@ using System.IO;
 using System.Text;
 using InkFlow.Core.Models;
 using InkFlow.Storage.Export;
+using StitchInk.V2.App;
+using StitchInk.V2.App.Controls;
 using StitchInk.V2.App.Native;
 using Xunit;
 
@@ -172,5 +174,98 @@ public sealed class EngineBridgeTests
         uint argb = InkEngineDtos.HexToArgb("#EF4444");
         Assert.Equal(0xFFEF4444u, argb);
         Assert.Equal("#EF4444", InkEngineDtos.ArgbToHex(argb));
+    }
+
+    [Fact]
+    public void InkCanvasHost_IsInteracting_IsFalseBeforeEngineInit()
+    {
+        Exception? threadEx = null;
+        bool engineReady = true;
+        bool interacting = true;
+
+        var sta = new Thread(() =>
+        {
+            try
+            {
+                using var host = new InkCanvasHost();
+                engineReady = host.IsEngineReady;
+                interacting = host.IsInteracting;
+            }
+            catch (Exception ex)
+            {
+                threadEx = ex;
+            }
+        });
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.Start();
+        sta.Join();
+
+        Assert.Null(threadEx);
+        Assert.False(engineReady);
+        Assert.False(interacting);
+    }
+
+    [Fact]
+    public void IdleDeferralPolicy_ThumbnailRefresh_RespectsVisibilityAndInteractionState()
+    {
+        Assert.Equal(1400, IdleDeferralPolicy.ThumbnailIdleMs);
+        Assert.False(IdleDeferralPolicy.ShouldStartThumbnailTimerOnSchedule(pagesPaneVisible: false));
+        Assert.True(IdleDeferralPolicy.ShouldStartThumbnailTimerOnSchedule(pagesPaneVisible: true));
+
+        Assert.Equal(
+            ThumbnailRefreshAction.DeferHidden,
+            IdleDeferralPolicy.EvaluateThumbnailRefresh(
+                pagesPaneVisible: false,
+                isInteracting: false,
+                pendingPageIndex: 0,
+                pageCount: 2,
+                isEngineReady: true));
+
+        Assert.Equal(
+            ThumbnailRefreshAction.DeferInteracting,
+            IdleDeferralPolicy.EvaluateThumbnailRefresh(
+                pagesPaneVisible: true,
+                isInteracting: true,
+                pendingPageIndex: 0,
+                pageCount: 2,
+                isEngineReady: true));
+
+        Assert.Equal(
+            ThumbnailRefreshAction.Execute,
+            IdleDeferralPolicy.EvaluateThumbnailRefresh(
+                pagesPaneVisible: true,
+                isInteracting: false,
+                pendingPageIndex: 1,
+                pageCount: 2,
+                isEngineReady: true));
+
+        Assert.Equal(
+            ThumbnailRefreshAction.ClearPending,
+            IdleDeferralPolicy.EvaluateThumbnailRefresh(
+                pagesPaneVisible: true,
+                isInteracting: false,
+                pendingPageIndex: -1,
+                pageCount: 2,
+                isEngineReady: true));
+
+        Assert.Equal(
+            ThumbnailRefreshAction.ClearPending,
+            IdleDeferralPolicy.EvaluateThumbnailRefresh(
+                pagesPaneVisible: true,
+                isInteracting: false,
+                pendingPageIndex: 0,
+                pageCount: 2,
+                isEngineReady: false));
+    }
+
+    [Fact]
+    public void IdleDeferralPolicy_AutoSave_DefersWhenInteractingAndClampsNormalInterval()
+    {
+        Assert.Equal(2, IdleDeferralPolicy.AutoSaveDeferSeconds);
+        Assert.Equal(AutoSaveTickAction.DeferInteracting, IdleDeferralPolicy.EvaluateAutoSaveTick(isInteracting: true));
+        Assert.Equal(AutoSaveTickAction.SaveNow, IdleDeferralPolicy.EvaluateAutoSaveTick(isInteracting: false));
+        Assert.Equal(TimeSpan.FromSeconds(5), IdleDeferralPolicy.GetNormalAutoSaveInterval(1));
+        Assert.Equal(TimeSpan.FromSeconds(10), IdleDeferralPolicy.GetNormalAutoSaveInterval(10));
+        Assert.Equal(TimeSpan.FromSeconds(300), IdleDeferralPolicy.GetNormalAutoSaveInterval(999));
     }
 }

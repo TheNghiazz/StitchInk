@@ -27,6 +27,53 @@ using IOPath = System.IO.Path;
 
 namespace StitchInk.V2.App;
 
+public enum ThumbnailRefreshAction
+{
+    ClearPending,
+    DeferHidden,
+    DeferInteracting,
+    Execute
+}
+
+public enum AutoSaveTickAction
+{
+    DeferInteracting,
+    SaveNow
+}
+
+/// <summary>
+/// Pure idle-deferral decisions for UI-thread thumbnail rasterization and auto-save.
+/// </summary>
+public static class IdleDeferralPolicy
+{
+    public const int ThumbnailIdleMs = 1400;
+    public const int AutoSaveDeferSeconds = 2;
+
+    public static ThumbnailRefreshAction EvaluateThumbnailRefresh(
+        bool pagesPaneVisible,
+        bool isInteracting,
+        int pendingPageIndex,
+        int pageCount,
+        bool isEngineReady)
+    {
+        if (!pagesPaneVisible)
+            return ThumbnailRefreshAction.DeferHidden;
+        if (isInteracting)
+            return ThumbnailRefreshAction.DeferInteracting;
+        if (pendingPageIndex >= 0 && pendingPageIndex < pageCount && isEngineReady)
+            return ThumbnailRefreshAction.Execute;
+        return ThumbnailRefreshAction.ClearPending;
+    }
+
+    public static bool ShouldStartThumbnailTimerOnSchedule(bool pagesPaneVisible) => pagesPaneVisible;
+
+    public static AutoSaveTickAction EvaluateAutoSaveTick(bool isInteracting)
+        => isInteracting ? AutoSaveTickAction.DeferInteracting : AutoSaveTickAction.SaveNow;
+
+    public static TimeSpan GetNormalAutoSaveInterval(int configuredSeconds)
+        => TimeSpan.FromSeconds(Math.Clamp(configuredSeconds, 5, 300));
+}
+
 public partial class MainWindow : Window
 {
     private static readonly string[] SwatchHexes =
@@ -179,26 +226,52 @@ public partial class MainWindow : Window
 
         _autoSaveTimer = new DispatcherTimer
         {
-            Interval = TimeSpan.FromSeconds(Math.Clamp(_appSettings.AutoSaveIntervalSeconds, 5, 300))
+            Interval = IdleDeferralPolicy.GetNormalAutoSaveInterval(_appSettings.AutoSaveIntervalSeconds)
         };
         _autoSaveTimer.Tick += async (_, _) =>
         {
             _autoSaveTimer.Stop();
+            if (IdleDeferralPolicy.EvaluateAutoSaveTick(InkHost.IsInteracting) == AutoSaveTickAction.DeferInteracting)
+            {
+                _autoSaveTimer.Interval = TimeSpan.FromSeconds(IdleDeferralPolicy.AutoSaveDeferSeconds);
+                _autoSaveTimer.Start();
+                return;
+            }
+
+            _autoSaveTimer.Interval = IdleDeferralPolicy.GetNormalAutoSaveInterval(_appSettings.AutoSaveIntervalSeconds);
             await SaveCurrentNoteAsync();
         };
 
-        _thumbRefreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(420) };
+        _thumbRefreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(IdleDeferralPolicy.ThumbnailIdleMs) };
         _thumbRefreshTimer.Tick += (_, _) =>
         {
             _thumbRefreshTimer.Stop();
-            if (_pendingThumbPageIdx >= 0 && _pendingThumbPageIdx < _pages.Count && InkHost.IsEngineReady)
+            switch (IdleDeferralPolicy.EvaluateThumbnailRefresh(
+                        _pagesPaneVisible,
+                        InkHost.IsInteracting,
+                        _pendingThumbPageIdx,
+                        _pages.Count,
+                        InkHost.IsEngineReady))
             {
-                int idx = _pendingThumbPageIdx;
-                string json = InkHost.ExportPageJson(idx);
-                InkEngineDtos.ApplyRustPayloadJsonToPage(_pages[idx], json);
-                UpdateSinglePageThumbnailVisual(idx);
+                case ThumbnailRefreshAction.DeferHidden:
+                    // Keep _pendingThumbPageIdx intact so showing the sidebar refreshes it lazily.
+                    return;
+                case ThumbnailRefreshAction.DeferInteracting:
+                    _thumbRefreshTimer.Start();
+                    return;
+                case ThumbnailRefreshAction.Execute:
+                {
+                    int idx = _pendingThumbPageIdx;
+                    string json = InkHost.ExportPageJson(idx);
+                    InkEngineDtos.ApplyRustPayloadJsonToPage(_pages[idx], json);
+                    UpdateSinglePageThumbnailVisual(idx);
+                    _pendingThumbPageIdx = -1;
+                    return;
+                }
+                default:
+                    _pendingThumbPageIdx = -1;
+                    return;
             }
-            _pendingThumbPageIdx = -1;
         };
     }
 
@@ -1497,7 +1570,10 @@ public partial class MainWindow : Window
     {
         _pendingThumbPageIdx = pageIdx;
         _thumbRefreshTimer.Stop();
-        _thumbRefreshTimer.Start();
+        if (IdleDeferralPolicy.ShouldStartThumbnailTimerOnSchedule(_pagesPaneVisible))
+        {
+            _thumbRefreshTimer.Start();
+        }
     }
 
     private async Task EnsureVisiblePdfBackgroundsAsync(int centerPageIndex)
@@ -1600,6 +1676,7 @@ public partial class MainWindow : Window
         _autoSaveTimer.Stop();
         if (_appSettings.AutoSaveEnabled)
         {
+            _autoSaveTimer.Interval = IdleDeferralPolicy.GetNormalAutoSaveInterval(_appSettings.AutoSaveIntervalSeconds);
             _autoSaveTimer.Start();
         }
     }
@@ -1640,6 +1717,10 @@ public partial class MainWindow : Window
             UiMotion.AnimateSidebarVisibility(PagesSidebarBorder, show: true, expandedWidth: 206);
             ButtonMotion.SetIsActive(BtnPagesPane, true);
             RefreshPagesSidebarHighlight();
+            if (_pendingThumbPageIdx >= 0)
+            {
+                ScheduleThumbnailRefresh(_pendingThumbPageIdx);
+            }
         }
     }
 
@@ -2035,7 +2116,7 @@ public partial class MainWindow : Window
     private void ApplyAppSettings(bool reloadPdfPages)
     {
         // 1. Auto-Save timer (10 sec idle)
-        _autoSaveTimer.Interval = TimeSpan.FromSeconds(Math.Clamp(_appSettings.AutoSaveIntervalSeconds, 5, 300));
+        _autoSaveTimer.Interval = IdleDeferralPolicy.GetNormalAutoSaveInterval(_appSettings.AutoSaveIntervalSeconds);
         if (!_appSettings.AutoSaveEnabled)
         {
             _autoSaveTimer.Stop();
@@ -2301,6 +2382,10 @@ public partial class MainWindow : Window
         _pagesPaneVisible = !_pagesPaneVisible;
         UiMotion.AnimateSidebarVisibility(PagesSidebarBorder, _pagesPaneVisible, expandedWidth: 206);
         ButtonMotion.SetIsActive(BtnPagesPane, _pagesPaneVisible);
+        if (_pagesPaneVisible && _pendingThumbPageIdx >= 0)
+        {
+            ScheduleThumbnailRefresh(_pendingThumbPageIdx);
+        }
         FocusCanvasDelayed();
     }
 
