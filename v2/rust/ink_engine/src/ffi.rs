@@ -70,6 +70,15 @@ pub unsafe extern "C" fn ink_engine_get_hwnd(engine: *mut c_void) -> isize {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ink_engine_is_interacting(engine: *mut c_void) -> u8 {
+    if engine.is_null() {
+        return 0;
+    }
+    let raw = engine as *const InkEngineInstance;
+    u8::from((*raw).is_interacting())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ink_engine_resize(
     engine: *mut c_void,
     width: i32,

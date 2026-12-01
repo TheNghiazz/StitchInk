@@ -68,6 +68,7 @@ public sealed class InkCanvasHost : HwndHost
     public event Func<Key, ModifierKeys, bool>? AcceleratorKeyDown;
 
     public bool IsEngineReady => _engine != IntPtr.Zero;
+    public bool IsInteracting => _engine != IntPtr.Zero && InkEngineNative.ink_engine_is_interacting(_engine) != 0;
 
     public InkCanvasHost()
     {

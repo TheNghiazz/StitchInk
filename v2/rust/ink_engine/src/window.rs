@@ -1,6 +1,7 @@
 use crate::d2d_renderer::D2DRenderer;
 use crate::error::{EngineError, EngineResult};
 use crate::ink_brushes::ActiveWetInk;
+use crate::ink_smoothing::StrokeSmoother;
 use crate::palm_camera::{Camera2D, PalmRejectionGuard, TouchGestureState};
 use crate::ruler::{RulerHit, RulerState};
 use crate::scene::{DocumentScene, InkPoint, InkStroke, PagePayloadDto};
@@ -11,7 +12,7 @@ use std::ffi::c_void;
 use std::sync::Once;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{ScreenToClient, ValidateRect};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -24,10 +25,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetMessageExtraInfo,
     GetWindowLongPtrW, LoadCursorW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, CS_OWNDC,
     GWLP_USERDATA, IDC_ARROW, PT_PEN, PT_TOUCH, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN,
-    WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_SIZE, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERLEAVE, WM_POINTERUP,
+    WM_POINTERUPDATE, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("StitchInkV2NativeCanvas");
@@ -63,6 +64,79 @@ enum RulerDragMode {
     Rotate,
 }
 
+#[derive(Clone, Copy)]
+struct DeviceRectEntry {
+    device_raw: isize,
+    dpi_bucket: u32,
+    dev: RECT,
+    disp: RECT,
+}
+
+/// Fixed-capacity stack cache mapping `(sourceDevice, dpi_bucket)` to pointer device/display rects.
+#[derive(Default)]
+struct DeviceRectCache {
+    entries: [Option<DeviceRectEntry>; 8],
+    next_slot: usize,
+}
+
+impl DeviceRectCache {
+    fn lookup(&self, device_raw: isize, dpi_bucket: u32) -> Option<(RECT, RECT)> {
+        self.entries.iter().flatten().find_map(|e| {
+            if e.device_raw == device_raw && e.dpi_bucket == dpi_bucket {
+                Some((e.dev, e.disp))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn insert(&mut self, device_raw: isize, dpi_bucket: u32, dev: RECT, disp: RECT) {
+        for slot in self.entries.iter_mut() {
+            if let Some(entry) = slot {
+                if entry.device_raw == device_raw {
+                    *entry = DeviceRectEntry {
+                        device_raw,
+                        dpi_bucket,
+                        dev,
+                        disp,
+                    };
+                    return;
+                }
+            }
+        }
+        for slot in self.entries.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(DeviceRectEntry {
+                    device_raw,
+                    dpi_bucket,
+                    dev,
+                    disp,
+                });
+                return;
+            }
+        }
+        let idx = self.next_slot % self.entries.len();
+        self.next_slot = (idx + 1) % self.entries.len();
+        self.entries[idx] = Some(DeviceRectEntry {
+            device_raw,
+            dpi_bucket,
+            dev,
+            disp,
+        });
+    }
+
+    fn clear(&mut self) {
+        self.entries = [None; 8];
+        self.next_slot = 0;
+    }
+}
+
+/// Returns true when a frame should render immediately rather than deferring to `WM_PAINT`.
+#[inline]
+fn should_render_now(slot_ready: bool, force_immediate: bool) -> bool {
+    force_immediate || slot_ready
+}
+
 pub struct InkEngineInstance {
     pub hwnd: HWND,
     pub renderer: D2DRenderer,
@@ -86,6 +160,7 @@ pub struct InkEngineInstance {
     active_erasing_from_hw: bool,
     active_page_for_stroke: usize,
     active_wet: Option<ActiveWetInk>,
+    active_smoother: Option<StrokeSmoother>,
     active_shape_drag: Option<(usize, EngineShape)>,
     active_lasso: Option<(usize, Vec<(f32, f32)>)>,
     active_rect_select: Option<(usize, (f32, f32, f32, f32))>,
@@ -99,6 +174,9 @@ pub struct InkEngineInstance {
 
     middle_panning: bool,
     middle_pan_last: (f32, f32),
+
+    device_rect_cache: DeviceRectCache,
+    render_dirty: bool,
 
     qpc_freq: i64,
     last_auto_append_ms: u64,
@@ -223,6 +301,7 @@ impl InkEngineInstance {
             active_erasing_from_hw: false,
             active_page_for_stroke: 0,
             active_wet: None,
+            active_smoother: None,
             active_shape_drag: None,
             active_lasso: None,
             active_rect_select: None,
@@ -234,6 +313,8 @@ impl InkEngineInstance {
             ruler_drag_last_world: (0.0, 0.0),
             middle_panning: false,
             middle_pan_last: (0.0, 0.0),
+            device_rect_cache: DeviceRectCache::default(),
+            render_dirty: false,
             qpc_freq: freq.max(1),
             last_auto_append_ms: 0,
             last_device_kind: PointerKind::None,
@@ -468,6 +549,7 @@ impl InkEngineInstance {
         } else {
             self.renderer.dpi()
         };
+        self.device_rect_cache.clear();
         self.renderer.resize(w as u32, h as u32, effective_dpi)?;
         self.clamp_camera_bounds();
         self.render()
@@ -542,7 +624,19 @@ impl InkEngineInstance {
         self.render()
     }
 
-    pub fn render(&mut self) -> EngineResult<()> {
+    pub fn is_interacting(&self) -> bool {
+        self.active_wet.is_some()
+            || self.active_is_erasing
+            || self.active_shape_drag.is_some()
+            || self.active_lasso.is_some()
+            || self.active_rect_select.is_some()
+            || self.dragging_selection.is_some()
+            || self.middle_panning
+            || self.ruler_drag != RulerDragMode::None
+    }
+
+    fn render_with_mode(&mut self, is_interactive_frame: bool) -> EngineResult<()> {
+        self.render_dirty = false;
         let wet_pair = self
             .active_wet
             .as_mut()
@@ -566,8 +660,28 @@ impl InkEngineInstance {
             &self.camera,
             self.eraser_cursor_world,
             self.writing_area_mode,
-            false,
+            is_interactive_frame,
         )
+    }
+
+    pub fn render(&mut self) -> EngineResult<()> {
+        self.render_with_mode(false)
+    }
+
+    pub fn render_interactive(&mut self) -> EngineResult<()> {
+        self.render_with_mode(true)
+    }
+
+    fn request_interactive_render(&mut self) {
+        if should_render_now(self.renderer.is_frame_slot_ready(), false) {
+            self.render_dirty = false;
+            let _ = self.render_interactive();
+        } else if !self.render_dirty {
+            self.render_dirty = true;
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+        }
     }
 
     fn client_px_to_dip(&self, x_px: f32, y_px: f32) -> (f32, f32) {
@@ -575,7 +689,7 @@ impl InkEngineInstance {
         (x_px * scale, y_px * scale)
     }
 
-    fn pointer_info_to_dip(&self, info: &POINTER_INFO) -> (f32, f32) {
+    fn pointer_info_to_dip(&mut self, info: &POINTER_INFO) -> (f32, f32) {
         let mut pt = info.ptPixelLocationRaw;
         if pt.x == 0 && pt.y == 0 {
             pt = info.ptPixelLocation;
@@ -585,13 +699,25 @@ impl InkEngineInstance {
             let _ = ScreenToClient(self.hwnd, &mut client_pt);
         }
 
-        let mut dev_rect = RECT::default();
-        let mut disp_rect = RECT::default();
         let mut sub_x = client_pt.x as f32;
         let mut sub_y = client_pt.y as f32;
 
-        if unsafe { GetPointerDeviceRects(info.sourceDevice, &mut dev_rect, &mut disp_rect).is_ok() }
-        {
+        let device_raw = info.sourceDevice.0 as isize;
+        let dpi_bucket = self.renderer.dpi().round() as u32;
+        let rects = if let Some(cached) = self.device_rect_cache.lookup(device_raw, dpi_bucket) {
+            Some(cached)
+        } else {
+            let mut dev_rect = RECT::default();
+            let mut disp_rect = RECT::default();
+            if unsafe { GetPointerDeviceRects(info.sourceDevice, &mut dev_rect, &mut disp_rect).is_ok() } {
+                self.device_rect_cache.insert(device_raw, dpi_bucket, dev_rect, disp_rect);
+                Some((dev_rect, disp_rect))
+            } else {
+                None
+            }
+        };
+
+        if let Some((dev_rect, disp_rect)) = rects {
             let dev_w = (dev_rect.right - dev_rect.left) as f64;
             let dev_h = (dev_rect.bottom - dev_rect.top) as f64;
             let disp_w = (disp_rect.right - disp_rect.left) as f64;
@@ -644,12 +770,14 @@ impl InkEngineInstance {
         let ((snapped_wx, snapped_wy), _) = self.ruler.snap_world_point(world_pt.0, world_pt.1, 18.0);
         let (page_idx, lx, ly) = self.doc.world_to_page(snapped_wx, snapped_wy);
         self.active_page_for_stroke = page_idx;
+        let clamped_pressure = pressure.clamp(0.05, 1.0);
+        self.active_smoother = Some(StrokeSmoother::new(lx, ly, clamped_pressure, now_ms as i64));
         let id = self.doc.next_entity_id();
         let mut stroke = InkStroke::from_config(id, self.pen);
         stroke.points.push(InkPoint {
             x: lx,
             y: ly,
-            pressure: pressure.clamp(0.05, 1.0),
+            pressure: clamped_pressure,
             tilt_x: tilt_x.clamp(-90.0, 90.0),
             tilt_y: tilt_y.clamp(-90.0, 90.0),
             timestamp_ms: now_ms as i64,
@@ -721,7 +849,7 @@ impl InkEngineInstance {
 
         if hw_eraser || self.tool.is_eraser() {
             self.start_erasing_at(world_pt, hw_eraser);
-            let _ = self.render();
+            let _ = self.render_interactive();
             return;
         }
 
@@ -734,7 +862,7 @@ impl InkEngineInstance {
                             self.drag_before_snapshot = Some((page_idx, page.payload()));
                         }
                         self.dragging_selection = Some((page_idx, (lx, ly)));
-                        let _ = self.render();
+                        let _ = self.render_interactive();
                         return;
                     }
                 }
@@ -747,7 +875,7 @@ impl InkEngineInstance {
             } else {
                 self.active_rect_select = Some((page_idx, (lx, ly, lx, ly)));
             }
-            let _ = self.render();
+            let _ = self.render_interactive();
             return;
         }
 
@@ -767,12 +895,12 @@ impl InkEngineInstance {
                 opacity: self.pen.opacity,
             };
             self.active_shape_drag = Some((page_idx, shape));
-            let _ = self.render();
+            let _ = self.render_interactive();
             return;
         }
 
         self.start_inking_at(world_pt, pressure, tilt_x, tilt_y, now_ms);
-        let _ = self.render();
+        let _ = self.render_interactive();
     }
 
     fn append_ink_point_world(
@@ -787,34 +915,48 @@ impl InkEngineInstance {
         let Some(ref mut wet) = self.active_wet else {
             return false;
         };
-        let ((snapped_wx, snapped_wy), _) = self.ruler.snap_world_point(world_pt.0, world_pt.1, 18.0);
+        let ((snapped_wx, snapped_wy), snapped) = self.ruler.snap_world_point(world_pt.0, world_pt.1, 18.0);
         let page = &self.doc.pages[self.active_page_for_stroke];
         let lx = snapped_wx - page.world_x;
         let ly = snapped_wy - page.world_y;
+        let clamped_pressure = pressure.clamp(0.05, 1.0);
+
+        let (fx, fy, fp, predicted_tip) = if let Some(ref mut smoother) = self.active_smoother {
+            let (sx, sy, sp) = smoother.filter(lx, ly, clamped_pressure, now_ms as i64);
+            if self.ruler.visible && snapped {
+                (lx, ly, sp.clamp(0.05, 1.0), None)
+            } else {
+                (sx, sy, sp.clamp(0.05, 1.0), smoother.predict_tip(7.0, 14.0))
+            }
+        } else {
+            (lx, ly, clamped_pressure, None)
+        };
 
         let min_step_sq = if is_pen { 0.04 } else { 0.36 };
         if let Some(last) = wet.stroke.points.last() {
-            let dx = lx - last.x;
-            let dy = ly - last.y;
-            if dx * dx + dy * dy < min_step_sq && (pressure - last.pressure).abs() < 0.04 {
+            let dx = fx - last.x;
+            let dy = fy - last.y;
+            if dx * dx + dy * dy < min_step_sq && (fp - last.pressure).abs() < 0.04 {
                 return false;
             }
         }
         wet.push_point(InkPoint {
-            x: lx,
-            y: ly,
-            pressure: pressure.clamp(0.05, 1.0),
+            x: fx,
+            y: fy,
+            pressure: fp,
             tilt_x: tilt_x.clamp(-90.0, 90.0),
             tilt_y: tilt_y.clamp(-90.0, 90.0),
             timestamp_ms: now_ms as i64,
         });
+        wet.set_predicted_tip(predicted_tip);
         true
     }
 
     fn commit_active_wet_only(&mut self) {
+        self.active_smoother = None;
         if let Some(wet) = self.active_wet.take() {
             let page_idx = self.active_page_for_stroke;
-            let stroke = wet.stroke;
+            let (stroke, gpu_ink, gpu_style) = wet.take_for_dry_bake();
             if !stroke.points.is_empty() && page_idx < self.doc.pages.len() {
                 if self.tool == ToolMode::Laserpoint {
                     self.doc.commit_laser_stroke(page_idx, stroke);
@@ -826,7 +968,10 @@ impl InkEngineInstance {
                 let page_world_x = self.doc.pages[page_idx].world_x;
                 let paper = self.doc.pages[page_idx].paper;
                 self.doc.commit_stroke(page_idx, stroke.clone());
-                let _ = self.renderer.append_dry_stroke(page_idx, &stroke, &paper);
+                let prebuilt = gpu_ink.as_ref().zip(gpu_style.as_ref());
+                let _ = self
+                    .renderer
+                    .append_dry_stroke_prebuilt(page_idx, &stroke, prebuilt, &paper);
                 self.notify_scene_changed(page_idx);
 
                 if self.auto_scroll_ltr && self.camera.zoom > 1.05 {
@@ -866,10 +1011,12 @@ impl InkEngineInstance {
     }
 
     pub fn finish_active_interaction(&mut self) {
+        let was_pan_or_ruler = self.middle_panning || self.ruler_drag != RulerDragMode::None;
         self.active_pointer_id = None;
         self.active_is_mouse = false;
         self.middle_panning = false;
         self.ruler_drag = RulerDragMode::None;
+        self.active_smoother = None;
 
         if self.active_is_erasing {
             let was_from_hw = self.active_erasing_from_hw;
@@ -928,6 +1075,8 @@ impl InkEngineInstance {
 
         if self.active_wet.is_some() {
             self.commit_active_wet_only();
+            let _ = self.render();
+        } else if was_pan_or_ruler {
             let _ = self.render();
         }
     }
@@ -1141,21 +1290,21 @@ impl InkEngineInstance {
                     let (sx, sy) = self.pointer_info_to_dip(&pen_info.pointerInfo);
                     let world_pt = self.camera.screen_to_page(sx, sy);
                     self.eraser_cursor_world = Some((world_pt.0, world_pt.1, self.eraser_radius_px));
-                    let _ = self.render();
+                    self.request_interactive_render();
                 } else if self.eraser_cursor_world.is_some() {
                     self.eraser_cursor_world = None;
-                    let _ = self.render();
+                    self.request_interactive_render();
                 }
                 return true;
             }
 
             let mut count = pen_info.pointerInfo.historyCount.clamp(1, 64);
-            let mut history = vec![POINTER_PEN_INFO::default(); count as usize];
+            let mut history = [POINTER_PEN_INFO::default(); 64];
             let ok = unsafe {
                 GetPointerPenInfoHistory(pointer_id, &mut count, Some(history.as_mut_ptr())).is_ok()
             };
             let packets: &[POINTER_PEN_INFO] = if ok && count > 0 {
-                &history[..(count as usize)]
+                &history[..(count as usize).min(history.len())]
             } else {
                 std::slice::from_ref(&pen_info)
             };
@@ -1252,7 +1401,7 @@ impl InkEngineInstance {
             }
 
             if needs_render {
-                let _ = self.render();
+                self.request_interactive_render();
             }
             return true;
         }
@@ -1269,7 +1418,7 @@ impl InkEngineInstance {
                 let world_pt = self.camera.screen_to_page(sx, sy);
                 if self.ruler_drag != RulerDragMode::None {
                     if self.apply_ruler_drag(world_pt) {
-                        let _ = self.render();
+                        self.request_interactive_render();
                     }
                     return true;
                 }
@@ -1293,21 +1442,21 @@ impl InkEngineInstance {
                             self.renderer.invalidate_page(p_idx);
                         }
                     }
-                    let _ = self.render();
+                    self.request_interactive_render();
                 } else if let Some((s_idx, ref mut sh)) = self.active_shape_drag {
                     let page = &self.doc.pages[s_idx];
                     sh.x1 = world_pt.0 - page.world_x;
                     sh.y1 = world_pt.1 - page.world_y;
-                    let _ = self.render();
+                    self.request_interactive_render();
                 } else if self.dragging_selection.is_some()
                     || self.active_lasso.is_some()
                     || self.active_rect_select.is_some()
                 {
                     if self.update_selection_drag_world(world_pt) {
-                        let _ = self.render();
+                        self.request_interactive_render();
                     }
                 } else if self.append_ink_point_world(world_pt, 0.55, 0.0, 0.0, now_ms, false) {
-                    let _ = self.render();
+                    self.request_interactive_render();
                 }
                 return true;
             }
@@ -1327,7 +1476,7 @@ impl InkEngineInstance {
                     if self.camera.pan_y < prev_pan_y {
                         self.maybe_trigger_auto_append_page(true);
                     }
-                    let _ = self.render();
+                    self.request_interactive_render();
                 }
                 return true;
             }
@@ -1423,8 +1572,17 @@ impl InkEngineInstance {
                 unsafe {
                     let _ = ValidateRect(self.hwnd, None);
                 }
-                let _ = self.render();
+                self.render_dirty = false;
+                if self.is_interacting() {
+                    let _ = self.render_interactive();
+                } else {
+                    let _ = self.render();
+                }
                 Some(LRESULT(0))
+            }
+            WM_DISPLAYCHANGE => {
+                self.device_rect_cache.clear();
+                None
             }
             WM_SIZE => {
                 let mut rc = RECT::default();
@@ -1545,14 +1703,14 @@ impl InkEngineInstance {
                     if dy < 0.0 {
                         self.maybe_trigger_auto_append_page(true);
                     }
-                    let _ = self.render();
+                    self.request_interactive_render();
                     return Some(LRESULT(0));
                 }
 
                 let world_pt = self.camera.screen_to_page(sx, sy);
                 if self.ruler_drag != RulerDragMode::None {
                     if self.apply_ruler_drag(world_pt) {
-                        let _ = self.render();
+                        self.request_interactive_render();
                     }
                     return Some(LRESULT(0));
                 }
@@ -1561,7 +1719,7 @@ impl InkEngineInstance {
                     if self.tool.is_eraser() {
                         self.eraser_cursor_world =
                             Some((world_pt.0, world_pt.1, self.eraser_radius_px));
-                        let _ = self.render();
+                        self.request_interactive_render();
                     }
                     return Some(LRESULT(0));
                 }
@@ -1590,21 +1748,21 @@ impl InkEngineInstance {
                             self.renderer.invalidate_page(p_idx);
                         }
                     }
-                    let _ = self.render();
+                    self.request_interactive_render();
                 } else if let Some((s_idx, ref mut sh)) = self.active_shape_drag {
                     let page = &self.doc.pages[s_idx];
                     sh.x1 = world_pt.0 - page.world_x;
                     sh.y1 = world_pt.1 - page.world_y;
-                    let _ = self.render();
+                    self.request_interactive_render();
                 } else if self.dragging_selection.is_some()
                     || self.active_lasso.is_some()
                     || self.active_rect_select.is_some()
                 {
                     if self.update_selection_drag_world(world_pt) {
-                        let _ = self.render();
+                        self.request_interactive_render();
                     }
                 } else if self.append_ink_point_world(world_pt, 0.6, 0.0, 0.0, now_ms, false) {
-                    let _ = self.render();
+                    self.request_interactive_render();
                 }
                 Some(LRESULT(0))
             }
@@ -1635,6 +1793,7 @@ impl InkEngineInstance {
                     unsafe {
                         let _ = ReleaseCapture();
                     }
+                    let _ = self.render();
                 }
                 Some(LRESULT(0))
             }
@@ -1677,7 +1836,7 @@ impl InkEngineInstance {
                         self.maybe_trigger_auto_append_page(true);
                     }
                 }
-                let _ = self.render();
+                self.request_interactive_render();
                 Some(LRESULT(0))
             }
             _ => None,
@@ -1699,4 +1858,45 @@ unsafe extern "system" fn canvas_wnd_proc(
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{should_render_now, DeviceRectCache};
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn device_rect_cache_hits_same_device_and_invalidates_on_dpi_or_clear() {
+        let mut cache = DeviceRectCache::default();
+        let dev = RECT {
+            left: 0,
+            top: 0,
+            right: 29600,
+            bottom: 18500,
+        };
+        let disp = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1600,
+        };
+
+        assert_eq!(cache.lookup(42, 96), None);
+        cache.insert(42, 96, dev, disp);
+
+        assert_eq!(cache.lookup(42, 96), Some((dev, disp)));
+        assert_eq!(cache.lookup(42, 144), None);
+        assert_eq!(cache.lookup(99, 96), None);
+
+        cache.clear();
+        assert_eq!(cache.lookup(42, 96), None);
+    }
+
+    #[test]
+    fn frame_pacing_renders_immediately_when_forced_or_slot_ready_and_defers_when_busy() {
+        assert!(should_render_now(false, true));
+        assert!(should_render_now(true, false));
+        assert!(!should_render_now(false, false));
+        assert!(should_render_now(true, true));
+    }
 }

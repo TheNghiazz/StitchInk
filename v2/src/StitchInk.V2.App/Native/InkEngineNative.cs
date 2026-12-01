@@ -86,6 +86,9 @@ internal static class InkEngineNative
     public static extern IntPtr ink_engine_get_hwnd(IntPtr engine);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern byte ink_engine_is_interacting(IntPtr engine);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int ink_engine_resize(IntPtr engine, int width, int height, float dpi);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
