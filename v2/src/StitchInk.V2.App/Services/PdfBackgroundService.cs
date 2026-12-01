@@ -18,16 +18,21 @@ public sealed class PdfBackgroundService : IDisposable
     private readonly Dictionary<string, PdfDocument> _docs = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, RenderedPdfBitmap> _bgraCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<string> _lruOrder = new();
-    private bool _disposed;
+    private int _disposed;
+
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     public bool HighQualityImport { get; set; } = true;
     public bool DefaultSaveQuality { get; set; }
 
     public void ClearRenderCache()
     {
+        if (IsDisposed) return;
+
         _gate.Wait();
         try
         {
+            if (IsDisposed) return;
             _bgraCache.Clear();
             _lruOrder.Clear();
         }
@@ -39,12 +44,20 @@ public sealed class PdfBackgroundService : IDisposable
 
     public async Task<List<(float WidthPx, float HeightPx)>> LoadPdfPageSizesAsync(string pdfFilePath, CancellationToken ct = default)
     {
+        if (IsDisposed)
+            return new List<(float WidthPx, float HeightPx)>();
+
         var doc = await GetOrOpenDocumentAsync(pdfFilePath, ct);
+        if (doc is null || IsDisposed)
+            return new List<(float WidthPx, float HeightPx)>();
+
         var result = new List<(float WidthPx, float HeightPx)>((int)doc.PageCount);
 
         for (uint i = 0; i < doc.PageCount; i++)
         {
             ct.ThrowIfCancellationRequested();
+            if (IsDisposed)
+                return new List<(float WidthPx, float HeightPx)>();
             using var page = doc.GetPage(i);
             double rawW = Math.Max(100.0, page.Size.Width);
             double rawH = Math.Max(100.0, page.Size.Height);
@@ -67,13 +80,14 @@ public sealed class PdfBackgroundService : IDisposable
         float targetLogicalHeight,
         CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(pdfFilePath) || !File.Exists(pdfFilePath) || pageIndex < 0)
+        if (IsDisposed || string.IsNullOrWhiteSpace(pdfFilePath) || !File.Exists(pdfFilePath) || pageIndex < 0)
             return null;
 
         string key = $"{pdfFilePath}|{pageIndex}";
         await _gate.WaitAsync(ct);
         try
         {
+            if (IsDisposed) return null;
             if (_bgraCache.TryGetValue(key, out var cached))
             {
                 TouchLru(key);
@@ -86,16 +100,19 @@ public sealed class PdfBackgroundService : IDisposable
         }
 
         var doc = await GetOrOpenDocumentAsync(pdfFilePath, ct);
-        if ((uint)pageIndex >= doc.PageCount) return null;
+        if (doc is null || IsDisposed || (uint)pageIndex >= doc.PageCount) return null;
 
         float dpiScale = HighQualityImport ? 3.0f : 1.6f;
         var (destW, destH) = ComputeRenderDimensions(targetLogicalWidth, targetLogicalHeight, dpiScale);
         byte[] pngBytes = await RenderPageToPngBytesAsync(doc, (uint)pageIndex, destW, destH, ct);
+        if (IsDisposed) return null;
+
         var decoded = DecodePngToPremultipliedBgra(pngBytes);
 
         await _gate.WaitAsync(ct);
         try
         {
+            if (IsDisposed) return null;
             if (!_bgraCache.ContainsKey(key))
             {
                 _bgraCache[key] = decoded;
@@ -122,15 +139,16 @@ public sealed class PdfBackgroundService : IDisposable
         float targetLogicalHeight,
         CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(pdfFilePath) || !File.Exists(pdfFilePath) || pageIndex < 0)
+        if (IsDisposed || string.IsNullOrWhiteSpace(pdfFilePath) || !File.Exists(pdfFilePath) || pageIndex < 0)
             return null;
 
         var doc = await GetOrOpenDocumentAsync(pdfFilePath, ct);
-        if ((uint)pageIndex >= doc.PageCount) return null;
+        if (doc is null || IsDisposed || (uint)pageIndex >= doc.PageCount) return null;
 
         float dpiScale = HighQualityImport ? 3.0f : 1.6f;
         var (destW, destH) = ComputeRenderDimensions(targetLogicalWidth, targetLogicalHeight, dpiScale);
         byte[] pngBytes = await RenderPageToPngBytesAsync(doc, (uint)pageIndex, destW, destH, ct);
+        if (IsDisposed) return null;
 
         using var msIn = new MemoryStream(pngBytes, writable: false);
         var decoder = new PngBitmapDecoder(msIn, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
@@ -146,11 +164,14 @@ public sealed class PdfBackgroundService : IDisposable
         return (msOut.ToArray(), rgbFrame.PixelWidth, rgbFrame.PixelHeight);
     }
 
-    private async Task<PdfDocument> GetOrOpenDocumentAsync(string pdfFilePath, CancellationToken ct)
+    private async Task<PdfDocument?> GetOrOpenDocumentAsync(string pdfFilePath, CancellationToken ct)
     {
+        if (IsDisposed) return null;
+
         await _gate.WaitAsync(ct);
         try
         {
+            if (IsDisposed) return null;
             if (_docs.TryGetValue(pdfFilePath, out var existing))
                 return existing;
         }
@@ -160,11 +181,15 @@ public sealed class PdfBackgroundService : IDisposable
         }
 
         var storageFile = await StorageFile.GetFileFromPathAsync(pdfFilePath).AsTask(ct);
+        if (IsDisposed) return null;
+
         var opened = await PdfDocument.LoadFromFileAsync(storageFile).AsTask(ct);
+        if (IsDisposed) return null;
 
         await _gate.WaitAsync(ct);
         try
         {
+            if (IsDisposed) return null;
             _docs[pdfFilePath] = opened;
             return opened;
         }
@@ -253,11 +278,29 @@ public sealed class PdfBackgroundService : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _docs.Clear();
-        _bgraCache.Clear();
-        _lruOrder.Clear();
-        _gate.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        bool acquired = false;
+        try
+        {
+            acquired = _gate.Wait(250);
+            if (acquired)
+            {
+                _docs.Clear();
+                _bgraCache.Clear();
+                _lruOrder.Clear();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            if (acquired)
+            {
+                _gate.Release();
+            }
+        }
     }
 }
