@@ -72,7 +72,7 @@
 
                 <!-- CENTER: Compact Editable Document Title + (Current/Total) -->
                 <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
-                    <Border CornerRadius="6" Padding="4,1" Margin="0,0,2,0">
+                    <Border x:Name="NoteTitleBorder" CornerRadius="6" Padding="4,1" Margin="0,0,2,0">
                         <Border.Style>
                             <Style TargetType="Border">
                                 <Setter Property="Background" Value="Transparent" />
@@ -732,7 +732,251 @@
             </Border>
         </Popup>
 
-        <!-- 11. Auto-Update Notification & 1-Click Downloader Popup -->
+        <!-- 11. Settings Panel Popup (Scrble Ink Settings Layout) -->
+        <Popup x:Name="SettingsPopup"
+               PlacementTarget="{Binding ElementName=BtnSidebar}"
+               Placement="Bottom"
+               HorizontalOffset="-6"
+               VerticalOffset="4"
+               AllowsTransparency="True"
+               StaysOpen="False"
+               controls:UiMotion.EnablePopupEntrance="True"
+               Closed="OnPopupClosed">
+            <Border Background="#F2F3F5"
+                    BorderBrush="#D1D5DB"
+                    BorderThickness="1"
+                    CornerRadius="4"
+                    Width="378"
+                    MaxHeight="735"
+                    Margin="10">
+                <Border.Effect>
+                    <DropShadowEffect Color="#0F172A" BlurRadius="24" ShadowDepth="5" Opacity="0.18" />
+                </Border.Effect>
+                <Grid>
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="24,14,24,20">
+                        <StackPanel>
+                            <!-- Header Row: PAGE SIZE + Close X -->
+                            <Grid Margin="0,0,0,6">
+                                <TextBlock Text="Page Size"
+                                           Typography.Capitals="SmallCaps"
+                                           FontSize="15"
+                                           Foreground="#111827"
+                                           VerticalAlignment="Bottom"
+                                           Margin="0,10,0,0" />
+                                <Button Style="{StaticResource SettingsCloseBtn}"
+                                        HorizontalAlignment="Right"
+                                        VerticalAlignment="Top"
+                                        Margin="0,-4,-10,0"
+                                        ToolTip="Đóng cài đặt (Esc)"
+                                        Click="OnCloseSettingsClick" />
+                            </Grid>
+
+                            <ComboBox x:Name="SettingsPageSizeCombo"
+                                      Style="{StaticResource SettingsComboBox}"
+                                      SelectionChanged="OnSettingsPageSizeChanged">
+                                <ComboBoxItem Tag="A2" Content="A2" />
+                                <ComboBoxItem Tag="A3" Content="A3" />
+                                <ComboBoxItem Tag="A4" Content="A4" />
+                                <ComboBoxItem Tag="A5" Content="A5" />
+                                <ComboBoxItem Tag="Letter" Content="Letter" />
+                                <ComboBoxItem Tag="Infinite" Content="Infinite" />
+                            </ComboBox>
+
+                            <!-- SAVE LOCATION -->
+                            <TextBlock Text="Save Location"
+                                       Typography.Capitals="SmallCaps"
+                                       FontSize="15"
+                                       Foreground="#111827"
+                                       Margin="0,18,0,6" />
+                            <ComboBox x:Name="SettingsSaveLocationCombo"
+                                      Style="{StaticResource SettingsComboBox}"
+                                      SelectionChanged="OnSettingsSaveLocationChanged">
+                                <ComboBoxItem Tag="LocalAppFolder" Content="Local App Folder" />
+                                <ComboBoxItem Tag="DocumentsFolder" Content="Documents Folder" />
+                                <ComboBoxItem Tag="CustomFolder" Content="Custom Folder..." />
+                            </ComboBox>
+                            <TextBlock x:Name="SettingsSavePathHint"
+                                       Text=""
+                                       FontSize="11"
+                                       Foreground="#64748B"
+                                       TextTrimming="CharacterEllipsis"
+                                       Visibility="Collapsed"
+                                       Margin="2,4,2,0" />
+
+                            <StackPanel Margin="0,6,0,0">
+                                <CheckBox x:Name="SettingsDefaultQualityToggle"
+                                          Style="{StaticResource SettingsToggleSwitch}"
+                                          Content="Default quality"
+                                          Checked="OnSettingsToggleChanged"
+                                          Unchecked="OnSettingsToggleChanged" />
+                                <CheckBox x:Name="SettingsAutoSaveToggle"
+                                          Style="{StaticResource SettingsToggleSwitch}"
+                                          Content="Auto-Save (10 sec of idle)"
+                                          Checked="OnSettingsToggleChanged"
+                                          Unchecked="OnSettingsToggleChanged" />
+                                <CheckBox x:Name="SettingsTitleBoxToggle"
+                                          Style="{StaticResource SettingsToggleSwitch}"
+                                          Content="Title box enabled"
+                                          Checked="OnSettingsToggleChanged"
+                                          Unchecked="OnSettingsToggleChanged" />
+                            </StackPanel>
+
+                            <!-- PDF IMPORT -->
+                            <TextBlock Text="PDF Import"
+                                       Typography.Capitals="SmallCaps"
+                                       FontSize="15"
+                                       Foreground="#111827"
+                                       Margin="0,16,0,4" />
+                            <CheckBox x:Name="SettingsPdfHighQualityToggle"
+                                      Style="{StaticResource SettingsToggleSwitch}"
+                                      Content="High quality (larger file size)"
+                                      Checked="OnSettingsToggleChanged"
+                                      Unchecked="OnSettingsToggleChanged" />
+
+                            <!-- BACK TO PEN -->
+                            <TextBlock Text="Back to Pen"
+                                       Typography.Capitals="SmallCaps"
+                                       FontSize="15"
+                                       Foreground="#111827"
+                                       Margin="0,14,0,4" />
+                            <CheckBox x:Name="SettingsBackToPenToggle"
+                                      Style="{StaticResource SettingsToggleSwitch}"
+                                      Content="Back to pen after each erase"
+                                      Checked="OnSettingsToggleChanged"
+                                      Unchecked="OnSettingsToggleChanged" />
+
+                            <!-- DOUBLE TAP -->
+                            <TextBlock Text="Double tap"
+                                       Typography.Capitals="SmallCaps"
+                                       FontSize="15"
+                                       Foreground="#111827"
+                                       Margin="0,14,0,4" />
+                            <CheckBox x:Name="SettingsDoubleTapZoomToggle"
+                                      Style="{StaticResource SettingsToggleSwitch}"
+                                      Content="Zoom in and out"
+                                      Checked="OnSettingsToggleChanged"
+                                      Unchecked="OnSettingsToggleChanged" />
+
+                            <!-- WRITING AREA -->
+                            <TextBlock Text="Writing Area"
+                                       Typography.Capitals="SmallCaps"
+                                       FontSize="15"
+                                       Foreground="#111827"
+                                       Margin="0,16,0,8" />
+
+                            <UniformGrid Columns="4" Margin="0,0,0,6">
+                                <!-- Tile 1: Full -->
+                                <Button x:Name="BtnWritingFull"
+                                        Style="{StaticResource SettingsWritingTileBtn}"
+                                        Tag="Full"
+                                        ToolTip="Viết trên toàn bộ trang"
+                                        Click="OnSelectWritingAreaClick">
+                                    <StackPanel HorizontalAlignment="Center">
+                                        <Border Width="24" Height="22" Background="#FFFFFF" BorderBrush="#111827" BorderThickness="1.2" Margin="0,0,0,6">
+                                            <Path Width="16" Height="12" Stretch="Uniform" Stroke="#005A9E" StrokeThickness="1.5"
+                                                  Data="M 1,3 Q 4,0 7,3 T 13,3 T 17,3 M 1,9 Q 4,6 7,9 T 13,9 T 17,9" />
+                                        </Border>
+                                        <TextBlock Text="Full" FontSize="12" TextAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+
+                                <!-- Tile 2: Bottom -->
+                                <Button x:Name="BtnWritingBottom"
+                                        Style="{StaticResource SettingsWritingTileBtn}"
+                                        Tag="Bottom"
+                                        ToolTip="Vùng viết nửa dưới"
+                                        Click="OnSelectWritingAreaClick">
+                                    <StackPanel HorizontalAlignment="Center">
+                                        <Border Width="24" Height="22" Background="#FFFFFF" BorderBrush="#111827" BorderThickness="1.2" Margin="0,0,0,6">
+                                            <Grid>
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="*" />
+                                                    <RowDefinition Height="*" />
+                                                </Grid.RowDefinitions>
+                                                <Border Grid.Row="1" Background="#111827">
+                                                    <Path Width="16" Height="6" Stretch="Uniform" Stroke="#FFFFFF" StrokeThickness="1.4"
+                                                          Data="M 1,3 Q 4,0 7,3 T 13,3 T 17,3" />
+                                                </Border>
+                                            </Grid>
+                                        </Border>
+                                        <TextBlock Text="Bottom" FontSize="12" TextAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+
+                                <!-- Tile 3: Bottom with Palm Guard -->
+                                <Button x:Name="BtnWritingBottomGuard"
+                                        Style="{StaticResource SettingsWritingTileBtn}"
+                                        Tag="BottomWithPalmGuard"
+                                        ToolTip="Vùng viết phía dưới có dải chống tỳ tay (Palm Guard)"
+                                        Click="OnSelectWritingAreaClick">
+                                    <StackPanel HorizontalAlignment="Center">
+                                        <Border Width="24" Height="22" Background="#FFFFFF" BorderBrush="#111827" BorderThickness="1.2" Margin="0,0,0,6">
+                                            <Grid>
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="45*" />
+                                                    <RowDefinition Height="55*" />
+                                                </Grid.RowDefinitions>
+                                                <Border Grid.Row="1" Background="#111827">
+                                                    <Path Width="16" Height="6" Stretch="Uniform" Stroke="#FFFFFF" StrokeThickness="1.4"
+                                                          Data="M 1,3 Q 4,0 7,3 T 13,3 T 17,3" />
+                                                </Border>
+                                            </Grid>
+                                        </Border>
+                                        <TextBlock Text="Bottom with&#x0a;Palm Guard" FontSize="11.5" LineHeight="15" TextAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+
+                                <!-- Tile 4: Top with Palm Guard -->
+                                <Button x:Name="BtnWritingTopGuard"
+                                        Style="{StaticResource SettingsWritingTileBtn}"
+                                        Tag="TopWithPalmGuard"
+                                        ToolTip="Vùng viết phía trên, nửa dưới làm vùng chống tỳ tay (Palm Guard)"
+                                        Click="OnSelectWritingAreaClick">
+                                    <StackPanel HorizontalAlignment="Center">
+                                        <Border Width="24" Height="22" Background="#FFFFFF" BorderBrush="#111827" BorderThickness="1.2" Margin="0,0,0,6">
+                                            <Grid>
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="55*" />
+                                                    <RowDefinition Height="45*" />
+                                                </Grid.RowDefinitions>
+                                                <Border Grid.Row="0" Background="#111827">
+                                                    <Path Width="16" Height="6" Stretch="Uniform" Stroke="#FFFFFF" StrokeThickness="1.4"
+                                                          Data="M 1,3 Q 4,0 7,3 T 13,3 T 17,3" />
+                                                </Border>
+                                            </Grid>
+                                        </Border>
+                                        <TextBlock Text="Top with Palm&#x0a;Guard" FontSize="11.5" LineHeight="15" TextAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+                            </UniformGrid>
+
+                            <CheckBox x:Name="SettingsAutoScrollToggle"
+                                      Style="{StaticResource SettingsToggleSwitch}"
+                                      Content="Auto-scroll left to right"
+                                      Checked="OnSettingsToggleChanged"
+                                      Unchecked="OnSettingsToggleChanged" />
+
+                            <!-- INPUT MODE -->
+                            <TextBlock Text="Input Mode"
+                                       Typography.Capitals="SmallCaps"
+                                       FontSize="15"
+                                       Foreground="#111827"
+                                       Margin="0,16,0,6" />
+                            <ComboBox x:Name="SettingsInputModeCombo"
+                                      Style="{StaticResource SettingsComboBox}"
+                                      SelectionChanged="OnSettingsInputModeChanged">
+                                <ComboBoxItem Tag="DigitizerPen" Content="Digitizer pen" />
+                                <ComboBoxItem Tag="PenAndTouch" Content="Pen &amp; Touch" />
+                                <ComboBoxItem Tag="PenOnly" Content="Pen only (no mouse)" />
+                                <ComboBoxItem Tag="TouchPassiveStylus" Content="Touch / Passive stylus" />
+                            </ComboBox>
+                        </StackPanel>
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+        </Popup>
+
+        <!-- 12. Auto-Update Notification & 1-Click Downloader Popup -->
         <Popup x:Name="UpdatePopup"
                PlacementTarget="{Binding ElementName=NormalTopToolbarBorder}"
                Placement="Bottom"

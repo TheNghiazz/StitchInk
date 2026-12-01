@@ -38,7 +38,9 @@ public enum PaperStandard
     A4,
     A5,
     Letter,
-    Infinite
+    Infinite,
+    A3,
+    A2
 }
 
 public enum EntityKind
@@ -106,6 +108,8 @@ public sealed record PaperConfig(
 
         var (w, h) = Standard switch
         {
+            PaperStandard.A2 => (1588f, 2246f),
+            PaperStandard.A3 => (1123f, 1588f),
             PaperStandard.A4 => (794f, 1123f),
             PaperStandard.A5 => (559f, 794f),
             PaperStandard.Letter => (816f, 1056f),

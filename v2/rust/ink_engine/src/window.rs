@@ -54,6 +54,7 @@ pub type AutoAppendPageFn = extern "C" fn(*mut c_void);
 pub type TextInsertRequestedFn = extern "C" fn(u32, f32, f32, f32, f32, *mut c_void);
 pub type ZoomChangedFn = extern "C" fn(f32, *mut c_void);
 pub type SelectionChangedFn = extern "C" fn(u8, u32, *mut c_void);
+pub type EraseCompletedFn = extern "C" fn(*mut c_void);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RulerDragMode {
@@ -113,9 +114,19 @@ pub struct InkEngineInstance {
     on_text_insert: Option<TextInsertRequestedFn>,
     on_zoom_changed: Option<ZoomChangedFn>,
     on_selection_changed: Option<SelectionChangedFn>,
+    on_erase_completed: Option<EraseCompletedFn>,
     last_notified_zoom: f32,
     last_notified_selection: (bool, usize),
     callback_user_data: *mut c_void,
+
+    // User interaction settings (from Settings panel)
+    pub back_to_pen_after_erase: bool,
+    pub double_tap_zoom_enabled: bool,
+    pub writing_area_mode: u32,
+    pub auto_scroll_ltr: bool,
+    pub input_mode: u32,
+    touch_tap_start: Option<(u32, f32, f32, u64)>,
+    last_touch_tap: Option<(f32, f32, u64)>,
 }
 
 impl InkEngineInstance {
@@ -236,9 +247,17 @@ impl InkEngineInstance {
             on_text_insert: None,
             on_zoom_changed: None,
             on_selection_changed: None,
+            on_erase_completed: None,
             last_notified_zoom: 1.0,
             last_notified_selection: (false, 0),
             callback_user_data: std::ptr::null_mut(),
+            back_to_pen_after_erase: true,
+            double_tap_zoom_enabled: true,
+            writing_area_mode: 0,
+            auto_scroll_ltr: false,
+            input_mode: 0,
+            touch_tap_start: None,
+            last_touch_tap: None,
         });
 
         let raw_ptr = (&mut *engine as *mut InkEngineInstance) as isize;
@@ -269,6 +288,55 @@ impl InkEngineInstance {
 
     pub fn set_selection_callback(&mut self, on_selection_changed: Option<SelectionChangedFn>) {
         self.on_selection_changed = on_selection_changed;
+    }
+
+    pub fn set_erase_completed_callback(&mut self, on_erase_completed: Option<EraseCompletedFn>) {
+        self.on_erase_completed = on_erase_completed;
+    }
+
+    pub fn set_interaction_settings(
+        &mut self,
+        back_to_pen_after_erase: bool,
+        double_tap_zoom_enabled: bool,
+        writing_area_mode: u32,
+        auto_scroll_ltr: bool,
+        input_mode: u32,
+    ) -> EngineResult<()> {
+        self.back_to_pen_after_erase = back_to_pen_after_erase;
+        self.double_tap_zoom_enabled = double_tap_zoom_enabled;
+        self.writing_area_mode = writing_area_mode.min(3);
+        self.auto_scroll_ltr = auto_scroll_ltr;
+        self.input_mode = input_mode.min(3);
+
+        // Apply input mode to palm rejection guard
+        match self.input_mode {
+            1 => {
+                // Pen & Touch
+                self.palm_guard.touch_inking_enabled = true;
+                self.palm_guard.max_finger_contact_dip = 24.0;
+            }
+            3 => {
+                // Touch / Passive stylus
+                self.palm_guard.touch_inking_enabled = true;
+                self.palm_guard.max_finger_contact_dip = 42.0;
+            }
+            _ => {
+                // 0: Digitizer pen, 2: Pen only (no mouse)
+                self.palm_guard.touch_inking_enabled = false;
+                self.palm_guard.max_finger_contact_dip = 24.0;
+            }
+        }
+
+        self.render()
+    }
+
+    fn palm_guard_top_y(&self) -> Option<f32> {
+        let (_, vh) = self.renderer.viewport_dip();
+        match self.writing_area_mode {
+            2 => Some(vh * 0.78),
+            3 => Some(vh * 0.56),
+            _ => None,
+        }
     }
 
     pub fn maybe_notify_selection_changed(&mut self) {
@@ -497,6 +565,7 @@ impl InkEngineInstance {
             &self.ruler,
             &self.camera,
             self.eraser_cursor_world,
+            self.writing_area_mode,
         )
     }
 
@@ -751,11 +820,30 @@ impl InkEngineInstance {
                     return;
                 }
                 let max_y = stroke.max_y();
+                let max_x = stroke.points.iter().map(|p| p.x).fold(0.0_f32, f32::max);
                 let page_h = self.doc.pages[page_idx].paper.page_height_px;
+                let page_world_x = self.doc.pages[page_idx].world_x;
                 let paper = self.doc.pages[page_idx].paper;
                 self.doc.commit_stroke(page_idx, stroke.clone());
                 let _ = self.renderer.append_dry_stroke(page_idx, &stroke, &paper);
                 self.notify_scene_changed(page_idx);
+
+                if self.auto_scroll_ltr && self.camera.zoom > 1.05 {
+                    let (vw, _) = self.renderer.viewport_dip();
+                    let stroke_right_sx = self.camera.pan_x + (page_world_x + max_x) * self.camera.zoom;
+                    if stroke_right_sx >= vw * 0.76 {
+                        let prev_pan_x = self.camera.pan_x;
+                        self.camera.pan_by(-(vw * 0.36), 0.0);
+                        self.clamp_camera_bounds();
+                        if (self.camera.pan_x - prev_pan_x).abs() < 8.0 {
+                            // Reached right margin of page: wrap back to left edge and advance down one line
+                            self.camera.pan_x = 24.0 - page_world_x * self.camera.zoom;
+                            self.camera.pan_by(0.0, -(44.0 * self.camera.zoom));
+                            self.clamp_camera_bounds();
+                            self.maybe_notify_active_page();
+                        }
+                    }
+                }
 
                 // Automatically append a fresh page when writing near the bottom of the last page
                 if page_idx + 1 == self.doc.pages.len() && max_y >= page_h * 0.85 {
@@ -783,9 +871,17 @@ impl InkEngineInstance {
         self.ruler_drag = RulerDragMode::None;
 
         if self.active_is_erasing {
+            let was_from_hw = self.active_erasing_from_hw;
             self.commit_active_erase_only();
             if !self.tool.is_eraser() {
                 self.eraser_cursor_world = None;
+            }
+            if !was_from_hw && self.tool.is_eraser() && self.back_to_pen_after_erase {
+                self.tool = ToolMode::Pen;
+                self.eraser_cursor_world = None;
+                if let Some(cb) = self.on_erase_completed {
+                    cb(self.callback_user_data);
+                }
             }
             let _ = self.render();
             return;
@@ -965,6 +1061,13 @@ impl InkEngineInstance {
                 return false;
             }
             let (sx, sy) = self.pointer_info_to_dip(&touch_info.pointerInfo);
+            // Ignore touches landing inside the active Palm Guard band
+            if let Some(guard_top) = self.palm_guard_top_y() {
+                if sy >= guard_top {
+                    return true;
+                }
+            }
+
             let dpi_scale = 96.0 / self.renderer.dpi();
             let cw = (touch_info.rcContactRaw.right - touch_info.rcContactRaw.left).abs() as f32
                 * dpi_scale;
@@ -972,8 +1075,40 @@ impl InkEngineInstance {
                 * dpi_scale;
 
             self.last_device_kind = PointerKind::Touch;
+
+            // Touch Inking (InputMode::PenAndTouch / TouchPassiveStylus):
+            // 1st finger draws when touch inking is enabled; a 2nd finger switches to pinch-zoom.
+            if self.palm_guard.touch_inking_enabled {
+                if self.active_pointer_id.is_none()
+                    && self.palm_guard.should_accept_for_inking(PointerKind::Touch, cw, ch, now_ms)
+                {
+                    let world_pt = self.camera.screen_to_page(sx, sy);
+                    self.touch_tap_start = None;
+                    self.begin_interaction(
+                        Some(pointer_id),
+                        false,
+                        (sx, sy),
+                        world_pt,
+                        0.55,
+                        0.0,
+                        0.0,
+                        false,
+                        now_ms,
+                    );
+                    return true;
+                } else if self.active_pointer_id.is_some() {
+                    // 2nd finger arrived -> finish active 1-finger stroke and fall through to navigation
+                    self.finish_active_interaction();
+                }
+            }
+
             if self.palm_guard.should_accept_touch_navigation(cw, ch, now_ms) {
                 self.touch_gestures.on_down(pointer_id, sx, sy);
+                if self.double_tap_zoom_enabled {
+                    self.touch_tap_start = Some((pointer_id, sx, sy, now_ms));
+                } else {
+                    self.touch_tap_start = None;
+                }
             }
             return true;
         }
@@ -1127,6 +1262,61 @@ impl InkEngineInstance {
                 return false;
             }
             let (sx, sy) = self.pointer_info_to_dip(&touch_info.pointerInfo);
+
+            // Active single-finger touch inking / erasing / shaping
+            if self.active_pointer_id == Some(pointer_id) {
+                let world_pt = self.camera.screen_to_page(sx, sy);
+                if self.ruler_drag != RulerDragMode::None {
+                    if self.apply_ruler_drag(world_pt) {
+                        let _ = self.render();
+                    }
+                    return true;
+                }
+                if self.active_is_erasing {
+                    let (p_idx, lx, ly) = self.doc.world_to_page(world_pt.0, world_pt.1);
+                    if p_idx != self.active_page_for_stroke {
+                        self.commit_active_erase_only();
+                        self.start_erasing_at(world_pt, false);
+                    } else {
+                        let prev = self.last_erase_local_pt.unwrap_or((lx, ly));
+                        self.last_erase_local_pt = Some((lx, ly));
+                        self.eraser_cursor_world =
+                            Some((world_pt.0, world_pt.1, self.eraser_radius_px));
+                        if self.doc.apply_erase_segment(
+                            p_idx,
+                            prev,
+                            (lx, ly),
+                            self.eraser_radius_px,
+                            self.eraser_whole_stroke,
+                        ) {
+                            self.renderer.invalidate_page(p_idx);
+                        }
+                    }
+                    let _ = self.render();
+                } else if let Some((s_idx, ref mut sh)) = self.active_shape_drag {
+                    let page = &self.doc.pages[s_idx];
+                    sh.x1 = world_pt.0 - page.world_x;
+                    sh.y1 = world_pt.1 - page.world_y;
+                    let _ = self.render();
+                } else if self.dragging_selection.is_some()
+                    || self.active_lasso.is_some()
+                    || self.active_rect_select.is_some()
+                {
+                    if self.update_selection_drag_world(world_pt) {
+                        let _ = self.render();
+                    }
+                } else if self.append_ink_point_world(world_pt, 0.55, 0.0, 0.0, now_ms, false) {
+                    let _ = self.render();
+                }
+                return true;
+            }
+
+            if let Some((tid, tx0, ty0, _)) = self.touch_tap_start {
+                if tid == pointer_id && (sx - tx0).hypot(sy - ty0) > 14.0 {
+                    self.touch_tap_start = None;
+                }
+            }
+
             if self.touch_gestures.is_active(pointer_id) {
                 let prev_pan_y = self.camera.pan_y;
                 if self.touch_gestures.on_move(pointer_id, sx, sy, &mut self.camera) {
@@ -1152,6 +1342,32 @@ impl InkEngineInstance {
 
         if self.touch_gestures.is_active(pointer_id) {
             self.touch_gestures.on_up(pointer_id);
+            if let Some((tid, tx0, ty0, t0)) = self.touch_tap_start.take() {
+                let now_ms = self.now_ms();
+                if tid == pointer_id && self.double_tap_zoom_enabled && now_ms.saturating_sub(t0) <= 260 {
+                    if let Some((lx, ly, lt)) = self.last_touch_tap {
+                        if now_ms.saturating_sub(lt) <= 380 && (tx0 - lx).hypot(ty0 - ly) <= 36.0 {
+                            self.last_touch_tap = None;
+                            let (vw, vh) = self.renderer.viewport_dip();
+                            let target_zoom = if self.camera.zoom < 1.35 { 1.85 } else { 1.0 };
+                            self.camera.zoom_into_content(
+                                target_zoom,
+                                tx0,
+                                ty0,
+                                vw,
+                                vh,
+                                self.doc.max_page_width,
+                                self.doc.total_height,
+                            );
+                            self.maybe_notify_active_page();
+                            self.maybe_notify_zoom_changed();
+                            let _ = self.render();
+                            return true;
+                        }
+                    }
+                    self.last_touch_tap = Some((tx0, ty0, now_ms));
+                }
+            }
             return true;
         }
 
@@ -1289,6 +1505,12 @@ impl InkEngineInstance {
                     SetCapture(self.hwnd);
                 }
                 let screen_dip = self.unpack_lparam_dip(lparam);
+                // InputMode::PenOnly (2): mouse pans instead of drawing accidental ink
+                if self.input_mode == 2 {
+                    self.middle_panning = true;
+                    self.middle_pan_last = screen_dip;
+                    return Some(LRESULT(0));
+                }
                 let world_pt = self.camera.screen_to_page(screen_dip.0, screen_dip.1);
                 let now_ms = self.now_ms();
                 self.last_device_kind = PointerKind::Mouse;

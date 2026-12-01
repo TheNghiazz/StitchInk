@@ -5,8 +5,8 @@ use crate::scene::{EngineImage, PagePayloadDto};
 use crate::shapes::ShapeKind;
 use crate::types::{PaperConfig, PaperConfigC, PenConfig, PenConfigC, TelemetrySnapshotC, ToolMode};
 use crate::window::{
-    ActivePageChangedFn, AutoAppendPageFn, InkEngineInstance, SceneChangedFn, SelectionChangedFn,
-    TextInsertRequestedFn, ZoomChangedFn,
+    ActivePageChangedFn, AutoAppendPageFn, EraseCompletedFn, InkEngineInstance, SceneChangedFn,
+    SelectionChangedFn, TextInsertRequestedFn, ZoomChangedFn,
 };
 use std::ffi::{c_char, c_void, CStr, CString};
 use windows::Win32::Foundation::HWND;
@@ -52,6 +52,7 @@ pub unsafe extern "C" fn ink_engine_destroy(engine: *mut c_void) -> i32 {
         let hwnd = (*raw).hwnd;
         (*raw).set_callbacks(None, None, None, None, None, std::ptr::null_mut());
         (*raw).set_selection_callback(None);
+        (*raw).set_erase_completed_callback(None);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
         let _ = Box::from_raw(raw);
@@ -649,6 +650,39 @@ pub unsafe extern "C" fn ink_engine_set_selection_callback(
         let eng = engine_mut(engine)?;
         eng.set_selection_callback(on_selection_changed);
         Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ink_engine_set_erase_completed_callback(
+    engine: *mut c_void,
+    on_erase_completed: Option<EraseCompletedFn>,
+) -> i32 {
+    ffi_guard(|| {
+        let eng = engine_mut(engine)?;
+        eng.set_erase_completed_callback(on_erase_completed);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ink_engine_set_interaction_settings(
+    engine: *mut c_void,
+    back_to_pen_after_erase: u8,
+    double_tap_zoom_enabled: u8,
+    writing_area_mode: u32,
+    auto_scroll_ltr: u8,
+    input_mode: u32,
+) -> i32 {
+    ffi_guard(|| {
+        let eng = engine_mut(engine)?;
+        eng.set_interaction_settings(
+            back_to_pen_after_erase != 0,
+            double_tap_zoom_enabled != 0,
+            writing_area_mode,
+            auto_scroll_ltr != 0,
+            input_mode,
+        )
     })
 }
 

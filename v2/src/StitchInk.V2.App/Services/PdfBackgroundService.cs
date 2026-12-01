@@ -20,6 +20,23 @@ public sealed class PdfBackgroundService : IDisposable
     private readonly LinkedList<string> _lruOrder = new();
     private bool _disposed;
 
+    public bool HighQualityImport { get; set; } = true;
+    public bool DefaultSaveQuality { get; set; }
+
+    public void ClearRenderCache()
+    {
+        _gate.Wait();
+        try
+        {
+            _bgraCache.Clear();
+            _lruOrder.Clear();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     public async Task<List<(float WidthPx, float HeightPx)>> LoadPdfPageSizesAsync(string pdfFilePath, CancellationToken ct = default)
     {
         var doc = await GetOrOpenDocumentAsync(pdfFilePath, ct);
@@ -71,7 +88,8 @@ public sealed class PdfBackgroundService : IDisposable
         var doc = await GetOrOpenDocumentAsync(pdfFilePath, ct);
         if ((uint)pageIndex >= doc.PageCount) return null;
 
-        var (destW, destH) = ComputeRenderDimensions(targetLogicalWidth, targetLogicalHeight, dpiScale: 3.0f);
+        float dpiScale = HighQualityImport ? 3.0f : 1.6f;
+        var (destW, destH) = ComputeRenderDimensions(targetLogicalWidth, targetLogicalHeight, dpiScale);
         byte[] pngBytes = await RenderPageToPngBytesAsync(doc, (uint)pageIndex, destW, destH, ct);
         var decoded = DecodePngToPremultipliedBgra(pngBytes);
 
@@ -110,7 +128,8 @@ public sealed class PdfBackgroundService : IDisposable
         var doc = await GetOrOpenDocumentAsync(pdfFilePath, ct);
         if ((uint)pageIndex >= doc.PageCount) return null;
 
-        var (destW, destH) = ComputeRenderDimensions(targetLogicalWidth, targetLogicalHeight, dpiScale: 3.0f);
+        float dpiScale = HighQualityImport ? 3.0f : 1.6f;
+        var (destW, destH) = ComputeRenderDimensions(targetLogicalWidth, targetLogicalHeight, dpiScale);
         byte[] pngBytes = await RenderPageToPngBytesAsync(doc, (uint)pageIndex, destW, destH, ct);
 
         using var msIn = new MemoryStream(pngBytes, writable: false);
@@ -119,7 +138,8 @@ public sealed class PdfBackgroundService : IDisposable
         var rgbFrame = new FormatConvertedBitmap(frame, PixelFormats.Bgr24, null, 0);
         rgbFrame.Freeze();
 
-        var encoder = new JpegBitmapEncoder { QualityLevel = 92 };
+        int quality = DefaultSaveQuality ? 76 : (HighQualityImport ? 92 : 84);
+        var encoder = new JpegBitmapEncoder { QualityLevel = quality };
         encoder.Frames.Add(BitmapFrame.Create(rgbFrame));
         using var msOut = new MemoryStream();
         encoder.Save(msOut);

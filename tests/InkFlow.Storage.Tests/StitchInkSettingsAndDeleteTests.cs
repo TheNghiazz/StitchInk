@@ -33,6 +33,38 @@ public sealed class StitchInkSettingsAndDeleteTests : IDisposable
     }
 
     [Fact]
+    public void AppSettingsStore_RoundTripsFullSettingsPanelOptions_AndPaperStandardA2A3()
+    {
+        var path = Path.Combine(_tempRoot, "full-settings.json");
+        var store = new AppSettingsStore(path);
+
+        var updated = new AppSettings(
+            AutoSaveEnabled: false,
+            AutoSaveIntervalSeconds: 10,
+            IsDarkMode: false,
+            PageSizeStandard: "A2",
+            SaveLocation: SaveLocationKind.CustomFolder,
+            CustomSaveFolder: @"C:\Notes\StitchInk",
+            DefaultQuality: true,
+            TitleBoxEnabled: false,
+            PdfImportHighQuality: false,
+            BackToPenAfterErase: false,
+            DoubleTapZoomEnabled: false,
+            WritingArea: WritingAreaMode.TopWithPalmGuard,
+            AutoScrollLeftToRight: true,
+            InputMode: CanvasInputMode.PenAndTouch);
+
+        store.Save(updated);
+        var loaded = store.Load();
+        Assert.Equal(updated, loaded);
+
+        var a2 = new PaperConfig(Standard: PaperStandard.A2).GetLogicalSize();
+        Assert.Equal((1588f, 2246f), a2);
+        var a3 = new PaperConfig(Standard: PaperStandard.A3).GetLogicalSize();
+        Assert.Equal((1123f, 1588f), a3);
+    }
+
+    [Fact]
     public void SqliteCatalogDb_DeleteNote_RemovesNoteAndFtsEntries()
     {
         var dbPath = Path.Combine(_tempRoot, "index.db");

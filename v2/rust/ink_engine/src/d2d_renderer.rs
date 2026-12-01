@@ -662,6 +662,7 @@ impl D2DRenderer {
         ruler: &RulerState,
         camera: &Camera2D,
         eraser_cursor_world: Option<(f32, f32, f32)>,
+        writing_area_mode: u32,
     ) -> EngineResult<()> {
         if self.viewport_w_px == 0 || self.viewport_h_px == 0 {
             return Ok(());
@@ -902,7 +903,10 @@ impl D2DRenderer {
             }
         }
 
-        let _ = vw;
+        if writing_area_mode != 0 {
+            self.draw_writing_area_overlay(vw, vh, writing_area_mode, is_dark_desk);
+        }
+
         let end_res = unsafe { self.dc.EndDraw(None, None) };
         if let Err(e) = end_res {
             if e.code().0 == D2DERR_RECREATE_TARGET {
@@ -928,6 +932,128 @@ impl D2DRenderer {
             .map_err(|e| EngineError::gpu("SwapChain::Present", e))?;
 
         draw_err
+    }
+
+    fn draw_writing_area_overlay(&self, vw: f32, vh: f32, mode: u32, is_dark: bool) {
+        if vw < 60.0 || vh < 80.0 {
+            return;
+        }
+        let mut prev_mat = Mat3x2::identity();
+        unsafe {
+            self.dc.GetTransform(&mut prev_mat);
+            self.dc.SetTransform(&Mat3x2::identity());
+        }
+
+        let accent = D2D1_COLOR_F {
+            r: 0.043,
+            g: 0.361,
+            b: 0.678,
+            a: 0.72,
+        };
+        let guard_bg = if is_dark {
+            D2D1_COLOR_F {
+                r: 0.09,
+                g: 0.11,
+                b: 0.15,
+                a: 0.78,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 0.89,
+                g: 0.91,
+                b: 0.94,
+                a: 0.76,
+            }
+        };
+        let label_col = if is_dark {
+            D2D1_COLOR_F {
+                r: 0.78,
+                g: 0.84,
+                b: 0.92,
+                a: 0.85,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 0.28,
+                g: 0.34,
+                b: 0.42,
+                a: 0.85,
+            }
+        };
+
+        let (split_y, draw_guard, label_text) = match mode {
+            1 => (vh * 0.56, false, "WRITING AREA"),
+            2 => (vh * 0.78, true, "PALM GUARD"),
+            3 => (vh * 0.56, true, "PALM GUARD"),
+            _ => {
+                unsafe { self.dc.SetTransform(&prev_mat) };
+                return;
+            }
+        };
+
+        unsafe {
+            if draw_guard {
+                if let Ok(bg_brush) = self.dc.CreateSolidColorBrush(&guard_bg, None) {
+                    let guard_rect = D2D_RECT_F {
+                        left: 0.0,
+                        top: split_y,
+                        right: vw,
+                        bottom: vh,
+                    };
+                    self.dc.FillRectangle(&guard_rect, &bg_brush);
+                }
+            }
+
+            if let Ok(line_brush) = self.dc.CreateSolidColorBrush(&accent, None) {
+                self.dc.DrawLine(
+                    D2D_POINT_2F { x: 0.0, y: split_y },
+                    D2D_POINT_2F { x: vw, y: split_y },
+                    &line_brush,
+                    1.5,
+                    None,
+                );
+            }
+
+            if let (Ok(fmt), Ok(txt_brush)) = (
+                self.dwrite_factory.CreateTextFormat(
+                    windows::core::w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    11.0,
+                    windows::core::w!("en-us"),
+                ),
+                self.dc.CreateSolidColorBrush(&label_col, None),
+            ) {
+                let wide: Vec<u16> = label_text.encode_utf16().collect();
+                let label_rect = if draw_guard {
+                    D2D_RECT_F {
+                        left: (vw * 0.5 - 64.0).max(12.0),
+                        top: split_y + 10.0,
+                        right: (vw * 0.5 + 64.0).min(vw - 12.0),
+                        bottom: split_y + 30.0,
+                    }
+                } else {
+                    D2D_RECT_F {
+                        left: (vw - 118.0).max(12.0),
+                        top: split_y + 6.0,
+                        right: vw - 12.0,
+                        bottom: split_y + 24.0,
+                    }
+                };
+                self.dc.DrawText(
+                    &wide,
+                    &fmt,
+                    &label_rect,
+                    &txt_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            self.dc.SetTransform(&prev_mat);
+        }
     }
 
     fn draw_ruler(&self, ruler: &RulerState, is_dark: bool) -> EngineResult<()> {

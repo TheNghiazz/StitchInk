@@ -69,6 +69,9 @@ internal delegate void ZoomChangedCallback(float zoom, IntPtr userData);
 [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
 internal delegate void SelectionChangedCallback(byte hasSelection, uint count, IntPtr userData);
 
+[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+internal delegate void EraseCompletedCallback(IntPtr userData);
+
 internal static class InkEngineNative
 {
     private const string DllName = "ink_engine.dll";
@@ -133,6 +136,20 @@ internal static class InkEngineNative
     public static extern int ink_engine_set_selection_callback(
         IntPtr engine,
         SelectionChangedCallback? onSelectionChanged);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int ink_engine_set_erase_completed_callback(
+        IntPtr engine,
+        EraseCompletedCallback? onEraseCompleted);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int ink_engine_set_interaction_settings(
+        IntPtr engine,
+        byte backToPenAfterErase,
+        byte doubleTapZoomEnabled,
+        uint writingAreaMode,
+        byte autoScrollLtr,
+        uint inputMode);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int ink_engine_add_image_bgra(

@@ -37,6 +37,7 @@ public sealed class InkCanvasHost : HwndHost
     private TextInsertRequestedCallback? _pinnedTextInsert;
     private ZoomChangedCallback? _pinnedZoomChanged;
     private SelectionChangedCallback? _pinnedSelectionChanged;
+    private EraseCompletedCallback? _pinnedEraseCompleted;
 
     private PenConfigC _pendingPen = new()
     {
@@ -51,6 +52,11 @@ public sealed class InkCanvasHost : HwndHost
     private float _pendingEraserRadius = 14f;
     private bool _pendingEraserWholeStroke = true;
     private bool _pendingRulerVisible;
+    private bool _pendingBackToPenAfterErase = true;
+    private bool _pendingDoubleTapZoomEnabled = true;
+    private uint _pendingWritingAreaMode;
+    private bool _pendingAutoScrollLtr;
+    private uint _pendingInputMode;
 
     public event Action<int>? SceneChanged;
     public event Action<int>? ActivePageChanged;
@@ -58,6 +64,7 @@ public sealed class InkCanvasHost : HwndHost
     public event Action<TextInsertRequest>? TextInsertRequested;
     public event Action<float>? ZoomChanged;
     public event Action<bool, int>? SelectionChanged;
+    public event Action? EraseCompleted;
     public event Func<Key, ModifierKeys, bool>? AcceleratorKeyDown;
 
     public bool IsEngineReady => _engine != IntPtr.Zero;
@@ -88,6 +95,7 @@ public sealed class InkCanvasHost : HwndHost
         _pinnedTextInsert = OnNativeTextInsertRequested;
         _pinnedZoomChanged = OnNativeZoomChanged;
         _pinnedSelectionChanged = OnNativeSelectionChanged;
+        _pinnedEraseCompleted = OnNativeEraseCompleted;
 
         InkEngineNative.ThrowIfError(
             InkEngineNative.ink_engine_set_callbacks(
@@ -104,6 +112,10 @@ public sealed class InkCanvasHost : HwndHost
             InkEngineNative.ink_engine_set_selection_callback(_engine, _pinnedSelectionChanged),
             "ink_engine_set_selection_callback");
 
+        InkEngineNative.ThrowIfError(
+            InkEngineNative.ink_engine_set_erase_completed_callback(_engine, _pinnedEraseCompleted),
+            "ink_engine_set_erase_completed_callback");
+
         ApplyPendingState();
 
         IntPtr childHwnd = InkEngineNative.ink_engine_get_hwnd(_engine);
@@ -114,6 +126,7 @@ public sealed class InkCanvasHost : HwndHost
     {
         if (_engine != IntPtr.Zero)
         {
+            InkEngineNative.ink_engine_set_erase_completed_callback(_engine, null);
             InkEngineNative.ink_engine_set_selection_callback(_engine, null);
             InkEngineNative.ink_engine_set_callbacks(_engine, null, null, null, null, null, IntPtr.Zero);
             InkEngineNative.ink_engine_destroy(_engine);
@@ -125,6 +138,7 @@ public sealed class InkCanvasHost : HwndHost
         _pinnedTextInsert = null;
         _pinnedZoomChanged = null;
         _pinnedSelectionChanged = null;
+        _pinnedEraseCompleted = null;
     }
 
     protected override void OnWindowPositionChanged(Rect rcBoundingBox)
@@ -190,6 +204,11 @@ public sealed class InkCanvasHost : HwndHost
         Dispatcher.BeginInvoke(() => SelectionChanged?.Invoke(active, selectedCount));
     }
 
+    private void OnNativeEraseCompleted(IntPtr _)
+    {
+        Dispatcher.BeginInvoke(() => EraseCompleted?.Invoke());
+    }
+
     private void ApplyPendingState()
     {
         if (_engine == IntPtr.Zero) return;
@@ -200,6 +219,40 @@ public sealed class InkCanvasHost : HwndHost
             _pendingEraserRadius,
             (byte)(_pendingEraserWholeStroke ? 1 : 0));
         InkEngineNative.ink_engine_set_ruler_visible(_engine, (byte)(_pendingRulerVisible ? 1 : 0));
+        InkEngineNative.ink_engine_set_interaction_settings(
+            _engine,
+            (byte)(_pendingBackToPenAfterErase ? 1 : 0),
+            (byte)(_pendingDoubleTapZoomEnabled ? 1 : 0),
+            _pendingWritingAreaMode,
+            (byte)(_pendingAutoScrollLtr ? 1 : 0),
+            _pendingInputMode);
+    }
+
+    public void SetInteractionSettings(
+        bool backToPenAfterErase,
+        bool doubleTapZoomEnabled,
+        uint writingAreaMode,
+        bool autoScrollLeftToRight,
+        uint inputMode)
+    {
+        _pendingBackToPenAfterErase = backToPenAfterErase;
+        _pendingDoubleTapZoomEnabled = doubleTapZoomEnabled;
+        _pendingWritingAreaMode = writingAreaMode;
+        _pendingAutoScrollLtr = autoScrollLeftToRight;
+        _pendingInputMode = inputMode;
+
+        if (_engine != IntPtr.Zero)
+        {
+            InkEngineNative.ThrowIfError(
+                InkEngineNative.ink_engine_set_interaction_settings(
+                    _engine,
+                    (byte)(backToPenAfterErase ? 1 : 0),
+                    (byte)(doubleTapZoomEnabled ? 1 : 0),
+                    writingAreaMode,
+                    (byte)(autoScrollLeftToRight ? 1 : 0),
+                    inputMode),
+                "ink_engine_set_interaction_settings");
+        }
     }
 
     public void SetPen(PenProfile profile)

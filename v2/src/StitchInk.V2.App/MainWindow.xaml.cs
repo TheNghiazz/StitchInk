@@ -17,6 +17,7 @@ using InkFlow.Core.Models;
 using InkFlow.Storage.Bundle;
 using InkFlow.Storage.Database;
 using InkFlow.Storage.Export;
+using InkFlow.Storage.Settings;
 using Microsoft.Win32;
 using StitchInk.V2.App.Controls;
 using StitchInk.V2.App.Native;
@@ -45,7 +46,10 @@ public partial class MainWindow : Window
     private sealed record ShapeGridDescriptor(bool IsText, ShapeKind Kind, bool Filled, string Label);
     private sealed record PaperPresetDescriptor(string Key, string Label, PaperPattern Pattern, float SpacingMm, bool BlueAccent);
 
-    private readonly string _workspaceRoot;
+    private readonly string _appDataRoot;
+    private readonly AppSettingsStore _settingsStore;
+    private AppSettings _appSettings;
+    private string _workspaceRoot;
     private readonly SqliteCatalogDb _catalogDb;
     private readonly PdfBackgroundService _pdfService = new();
     private readonly AutoUpdateService _autoUpdater = new();
@@ -98,6 +102,7 @@ public partial class MainWindow : Window
     private HwndSource? _mainHwndSource;
     private Popup? _lastClosedOnTargetPopup;
     private long _lastClosedOnTargetTick;
+    private bool _suppressSettingsDismissForDialog;
 
     private PenProfile ActivePen
     {
@@ -122,12 +127,15 @@ public partial class MainWindow : Window
             new("Calligraphy xanh", PenKind.Calligraphy, "#0B5CAD", 1.6f, true, false, 1.0f)
         ];
 
-        string appData = IOPath.Combine(
+        _appDataRoot = IOPath.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "StitchInkV2");
-        _workspaceRoot = IOPath.Combine(appData, "Workspaces");
+        Directory.CreateDirectory(_appDataRoot);
+        _settingsStore = new AppSettingsStore(IOPath.Combine(_appDataRoot, "settings.json"));
+        _appSettings = _settingsStore.Load();
+        _workspaceRoot = ResolveWorkspaceRoot(_appSettings);
         Directory.CreateDirectory(_workspaceRoot);
-        _catalogDb = new SqliteCatalogDb(IOPath.Combine(appData, "catalog.db"));
+        _catalogDb = new SqliteCatalogDb(IOPath.Combine(_appDataRoot, "catalog.db"));
 
         BuildColorSwatches();
         BuildPenPresetStrip();
@@ -141,6 +149,7 @@ public partial class MainWindow : Window
         InkHost.TextInsertRequested += OnTextInsertRequested;
         InkHost.ZoomChanged += OnEngineZoomChanged;
         InkHost.SelectionChanged += OnEngineSelectionChanged;
+        InkHost.EraseCompleted += OnEngineEraseCompleted;
         InkHost.AcceleratorKeyDown += HandleCanvasShortcutKey;
         Loaded += OnWindowLoaded;
         Deactivated += OnWindowDismissPopups;
@@ -168,7 +177,10 @@ public partial class MainWindow : Window
         };
         BrowseScreen.DeleteNoteRequested += DeleteNoteById;
 
-        _autoSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
+        _autoSaveTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(Math.Clamp(_appSettings.AutoSaveIntervalSeconds, 5, 300))
+        };
         _autoSaveTimer.Tick += async (_, _) =>
         {
             _autoSaveTimer.Stop();
@@ -247,7 +259,9 @@ public partial class MainWindow : Window
         }
 
         SyncUiFromState();
+        SyncSettingsPopupUi();
         ApplyToolsToEngine();
+        ApplyAppSettings(reloadPdfPages: false);
         RefreshUndoRedoButtons();
         FocusCanvasDelayed();
         _ = DelayedStartupUpdateCheckAsync();
@@ -407,7 +421,8 @@ public partial class MainWindow : Window
         EraserPopup,
         SelectPopup,
         TextInputPopup,
-        RecognizePopup
+        RecognizePopup,
+        SettingsPopup
     ];
 
     private bool IsToggleButtonPopup(Popup popup) =>
@@ -447,19 +462,25 @@ public partial class MainWindow : Window
         ReferenceEquals(_lastClosedOnTargetPopup, popup)
         && (Environment.TickCount64 - _lastClosedOnTargetTick) <= windowMs;
 
+    private bool IsAnySettingsComboDropDownOpen() =>
+        SettingsPageSizeCombo.IsDropDownOpen
+        || SettingsSaveLocationCombo.IsDropDownOpen
+        || SettingsInputModeCombo.IsDropDownOpen;
+
     private void OnWindowDismissPopups(object? sender, EventArgs e)
     {
+        if (_suppressSettingsDismissForDialog) return;
         CloseDismissiblePopups();
     }
 
     private void OnWindowSizeDismissPopups(object sender, SizeChangedEventArgs e)
     {
-        if (IsLoaded) CloseDismissiblePopups();
+        if (IsLoaded && !_suppressSettingsDismissForDialog) CloseDismissiblePopups();
     }
 
     private void OnThreadFilterMessage(ref MSG msg, ref bool handled)
     {
-        if (handled || !IsLoaded) return;
+        if (handled || !IsLoaded || _suppressSettingsDismissForDialog) return;
         if (!PopupDismissHelper.IsDismissMessage(msg.message, out bool lParamIsScreenCoords)) return;
         if (!HasOpenDismissiblePopup()) return;
         if (!PopupDismissHelper.TryGetMessageScreenPoint(in msg, lParamIsScreenCoords, out int screenX, out int screenY))
@@ -471,6 +492,10 @@ public partial class MainWindow : Window
         foreach (var popup in GetDismissiblePopups())
         {
             if (!popup.IsOpen) continue;
+
+            // Keep SettingsPopup open while the user interacts with one of its ComboBox dropdown lists
+            if (ReferenceEquals(popup, SettingsPopup) && IsAnySettingsComboDropDownOpen())
+                continue;
 
             bool insidePopup = PopupDismissHelper.IsScreenPointInsidePopup(popup, screenX, screenY);
             bool isTogglePopup = IsToggleButtonPopup(popup);
@@ -1244,7 +1269,12 @@ public partial class MainWindow : Window
             Title = title,
             FolderPath = folderPath
         };
-        var page = new PageModel { Paper = new PaperConfig(Pattern: PaperPattern.MathGrid) };
+        var page = new PageModel
+        {
+            Paper = new PaperConfig(
+                Pattern: PaperPattern.MathGrid,
+                Standard: ParsePageStandard(_appSettings.PageSizeStandard))
+        };
         page.Layers.Add(new LayerNode { Name = "Ink Layer", Order = 0 });
         manifest.PageOrder.Add(page.Id);
 
@@ -1568,7 +1598,10 @@ public partial class MainWindow : Window
     {
         _hasUnsavedChanges = true;
         _autoSaveTimer.Stop();
-        _autoSaveTimer.Start();
+        if (_appSettings.AutoSaveEnabled)
+        {
+            _autoSaveTimer.Start();
+        }
     }
 
     // =========================================================================
@@ -1624,10 +1657,11 @@ public partial class MainWindow : Window
             bool lastIsPdf = lastPage?.Entities.OfType<PdfPageEntity>().Any() == true;
 
             PaperConfig nextPaper = lastPage is null
-                ? new PaperConfig(Pattern: PaperPattern.MathGrid)
+                ? new PaperConfig(Pattern: PaperPattern.MathGrid, Standard: ParsePageStandard(_appSettings.PageSizeStandard))
                 : lastIsPdf
                     ? new PaperConfig(
                         Pattern: PaperPattern.MathGrid,
+                        Standard: ParsePageStandard(_appSettings.PageSizeStandard),
                         IsLandscape: lastPage.Paper.IsLandscape,
                         BackgroundHex: "#FDFCFA",
                         CustomWidthPx: lastPage.Paper.CustomWidthPx,
@@ -1887,8 +1921,308 @@ public partial class MainWindow : Window
     private void OnSidebarSettingsClick(object sender, RoutedEventArgs e)
     {
         SidebarPopup.IsOpen = false;
-        SyncPaperPopupState();
-        PaperPopup.IsOpen = true;
+        CloseDismissiblePopups(except: SettingsPopup);
+        SyncSettingsPopupUi();
+        SettingsPopup.IsOpen = true;
+    }
+
+    private void OnCloseSettingsClick(object sender, RoutedEventArgs e)
+    {
+        SettingsPopup.IsOpen = false;
+        FocusCanvasDelayed();
+    }
+
+    private static PaperStandard ParsePageStandard(string? value) => value?.Trim() switch
+    {
+        "A2" => PaperStandard.A2,
+        "A3" => PaperStandard.A3,
+        "A4" => PaperStandard.A4,
+        "A5" => PaperStandard.A5,
+        "Letter" => PaperStandard.Letter,
+        "Infinite" => PaperStandard.Infinite,
+        _ => PaperStandard.A4
+    };
+
+    private string ResolveWorkspaceRoot(AppSettings settings)
+    {
+        string fallback = IOPath.Combine(_appDataRoot, "Workspaces");
+        return settings.SaveLocation switch
+        {
+            SaveLocationKind.DocumentsFolder => IOPath.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+                "StitchInk"),
+            SaveLocationKind.CustomFolder when !string.IsNullOrWhiteSpace(settings.CustomSaveFolder) =>
+                settings.CustomSaveFolder!,
+            _ => fallback
+        };
+    }
+
+    private void SyncSettingsPopupUi()
+    {
+        bool prevSuppress = _suppressUiEvents;
+        _suppressUiEvents = true;
+        try
+        {
+            SelectComboByTag(SettingsPageSizeCombo, _appSettings.PageSizeStandard);
+            SelectComboByTag(SettingsSaveLocationCombo, _appSettings.SaveLocation.ToString());
+            SelectComboByTag(SettingsInputModeCombo, _appSettings.InputMode.ToString());
+
+            if (_appSettings.SaveLocation == SaveLocationKind.CustomFolder
+                && !string.IsNullOrWhiteSpace(_appSettings.CustomSaveFolder))
+            {
+                SettingsSavePathHint.Text = _appSettings.CustomSaveFolder;
+                SettingsSavePathHint.ToolTip = _appSettings.CustomSaveFolder;
+                SettingsSavePathHint.Visibility = Visibility.Visible;
+            }
+            else if (_appSettings.SaveLocation == SaveLocationKind.DocumentsFolder)
+            {
+                string docsPath = ResolveWorkspaceRoot(_appSettings);
+                SettingsSavePathHint.Text = docsPath;
+                SettingsSavePathHint.ToolTip = docsPath;
+                SettingsSavePathHint.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                SettingsSavePathHint.Visibility = Visibility.Collapsed;
+            }
+
+            SettingsDefaultQualityToggle.IsChecked = _appSettings.DefaultQuality;
+            SettingsAutoSaveToggle.IsChecked = _appSettings.AutoSaveEnabled;
+            SettingsTitleBoxToggle.IsChecked = _appSettings.TitleBoxEnabled;
+            SettingsPdfHighQualityToggle.IsChecked = _appSettings.PdfImportHighQuality;
+            SettingsBackToPenToggle.IsChecked = _appSettings.BackToPenAfterErase;
+            SettingsDoubleTapZoomToggle.IsChecked = _appSettings.DoubleTapZoomEnabled;
+            SettingsAutoScrollToggle.IsChecked = _appSettings.AutoScrollLeftToRight;
+
+            ButtonMotion.SetIsActive(BtnWritingFull, _appSettings.WritingArea == WritingAreaMode.Full);
+            ButtonMotion.SetIsActive(BtnWritingBottom, _appSettings.WritingArea == WritingAreaMode.Bottom);
+            ButtonMotion.SetIsActive(BtnWritingBottomGuard, _appSettings.WritingArea == WritingAreaMode.BottomWithPalmGuard);
+            ButtonMotion.SetIsActive(BtnWritingTopGuard, _appSettings.WritingArea == WritingAreaMode.TopWithPalmGuard);
+        }
+        finally
+        {
+            _suppressUiEvents = prevSuppress;
+        }
+    }
+
+    private static void SelectComboByTag(ComboBox combo, string tag)
+    {
+        for (int i = 0; i < combo.Items.Count; i++)
+        {
+            if (combo.Items[i] is ComboBoxItem item
+                && string.Equals(item.Tag as string, tag, StringComparison.OrdinalIgnoreCase))
+            {
+                combo.SelectedIndex = i;
+                return;
+            }
+        }
+        if (combo.Items.Count > 0) combo.SelectedIndex = 0;
+    }
+
+    private void PersistAndApplySettings(bool reloadPdfPages = false)
+    {
+        try
+        {
+            _settingsStore.Save(_appSettings);
+        }
+        catch
+        {
+            // Ignore transient settings write error
+        }
+        ApplyAppSettings(reloadPdfPages);
+    }
+
+    private void ApplyAppSettings(bool reloadPdfPages)
+    {
+        // 1. Auto-Save timer (10 sec idle)
+        _autoSaveTimer.Interval = TimeSpan.FromSeconds(Math.Clamp(_appSettings.AutoSaveIntervalSeconds, 5, 300));
+        if (!_appSettings.AutoSaveEnabled)
+        {
+            _autoSaveTimer.Stop();
+        }
+        else if (_hasUnsavedChanges)
+        {
+            _autoSaveTimer.Stop();
+            _autoSaveTimer.Start();
+        }
+
+        // 2. Title box visibility
+        NoteTitleBorder.Visibility = _appSettings.TitleBoxEnabled ? Visibility.Visible : Visibility.Collapsed;
+
+        // 3. PDF Import & Save Quality
+        bool pdfQualityChanged = _pdfService.HighQualityImport != _appSettings.PdfImportHighQuality;
+        _pdfService.HighQualityImport = _appSettings.PdfImportHighQuality;
+        _pdfService.DefaultSaveQuality = _appSettings.DefaultQuality;
+        if (reloadPdfPages || pdfQualityChanged)
+        {
+            _pdfService.ClearRenderCache();
+            _uploadedPdfPages.Clear();
+            _ = EnsureVisiblePdfBackgroundsAsync(_currentPageIndex);
+        }
+
+        // 4. Rust Canvas Interaction Settings
+        InkHost.SetInteractionSettings(
+            _appSettings.BackToPenAfterErase,
+            _appSettings.DoubleTapZoomEnabled,
+            (uint)_appSettings.WritingArea,
+            _appSettings.AutoScrollLeftToRight,
+            (uint)_appSettings.InputMode);
+    }
+
+    private void OnSettingsPageSizeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressUiEvents || !IsLoaded) return;
+        if (SettingsPageSizeCombo.SelectedItem is not ComboBoxItem item || item.Tag is not string stdTag)
+            return;
+
+        var standard = ParsePageStandard(stdTag);
+        _appSettings = _appSettings with { PageSizeStandard = standard.ToString() };
+        PersistAndApplySettings();
+
+        // Apply selected Page Size to all non-PDF pages of the active note
+        bool anyChanged = false;
+        for (int i = 0; i < _pages.Count; i++)
+        {
+            bool isPdf = _pages[i].Entities.OfType<PdfPageEntity>().Any();
+            if (isPdf) continue;
+
+            var cur = _pages[i].Paper;
+            if (cur.Standard == standard && cur.CustomWidthPx is null && cur.CustomHeightPx is null)
+                continue;
+
+            _pages[i].Paper = cur with
+            {
+                Standard = standard,
+                CustomWidthPx = null,
+                CustomHeightPx = null
+            };
+            InkHost.SetPagePaper(i, _pages[i].Paper);
+            UpdateSinglePageThumbnailVisual(i);
+            anyChanged = true;
+        }
+
+        if (anyChanged)
+        {
+            int activeIdx = Math.Clamp(_currentPageIndex, 0, _pages.Count - 1);
+            InkHost.ScrollToPage(activeIdx);
+            MarkDirty();
+        }
+    }
+
+    private async void OnSettingsSaveLocationChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressUiEvents || !IsLoaded) return;
+        if (SettingsSaveLocationCombo.SelectedItem is not ComboBoxItem item
+            || item.Tag is not string tag
+            || !Enum.TryParse<SaveLocationKind>(tag, out var nextLoc))
+        {
+            return;
+        }
+
+        string? nextCustomFolder = _appSettings.CustomSaveFolder;
+        if (nextLoc == SaveLocationKind.CustomFolder)
+        {
+            _suppressSettingsDismissForDialog = true;
+            try
+            {
+                var dlg = new OpenFolderDialog
+                {
+                    Title = "Chọn thư mục lưu ghi chú StitchInk",
+                    InitialDirectory = Directory.Exists(nextCustomFolder) ? nextCustomFolder : _workspaceRoot
+                };
+                if (dlg.ShowDialog(this) != true || string.IsNullOrWhiteSpace(dlg.FolderName))
+                {
+                    SyncSettingsPopupUi();
+                    return;
+                }
+                nextCustomFolder = dlg.FolderName;
+            }
+            finally
+            {
+                _suppressSettingsDismissForDialog = false;
+            }
+        }
+
+        _appSettings = _appSettings with
+        {
+            SaveLocation = nextLoc,
+            CustomSaveFolder = nextCustomFolder
+        };
+        string newRoot = ResolveWorkspaceRoot(_appSettings);
+        try
+        {
+            Directory.CreateDirectory(newRoot);
+            _workspaceRoot = newRoot;
+            BrowseScreen.Initialize(_catalogDb, _workspaceRoot, _pdfService);
+            if (_manifest is not null)
+            {
+                string targetBundle = IOPath.Combine(_workspaceRoot, $"{_manifest.Id:N}.inknote");
+                _store = new DocumentBundleStore(targetBundle);
+                _store.EnsureStructure();
+                _hasUnsavedChanges = true;
+                await SaveCurrentNoteAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Không thể chuyển thư mục lưu:\n{ex.Message}", "Settings — StitchInk v2",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+
+        PersistAndApplySettings();
+        SyncSettingsPopupUi();
+    }
+
+    private void OnSettingsToggleChanged(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || !IsLoaded) return;
+
+        bool prevPdfHq = _appSettings.PdfImportHighQuality;
+        _appSettings = _appSettings with
+        {
+            DefaultQuality = SettingsDefaultQualityToggle.IsChecked == true,
+            AutoSaveEnabled = SettingsAutoSaveToggle.IsChecked == true,
+            TitleBoxEnabled = SettingsTitleBoxToggle.IsChecked == true,
+            PdfImportHighQuality = SettingsPdfHighQualityToggle.IsChecked == true,
+            BackToPenAfterErase = SettingsBackToPenToggle.IsChecked == true,
+            DoubleTapZoomEnabled = SettingsDoubleTapZoomToggle.IsChecked == true,
+            AutoScrollLeftToRight = SettingsAutoScrollToggle.IsChecked == true
+        };
+
+        PersistAndApplySettings(reloadPdfPages: prevPdfHq != _appSettings.PdfImportHighQuality);
+    }
+
+    private void OnSelectWritingAreaClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button b || b.Tag is not string tag || !Enum.TryParse<WritingAreaMode>(tag, out var mode))
+            return;
+
+        _appSettings = _appSettings with { WritingArea = mode };
+        PersistAndApplySettings();
+        SyncSettingsPopupUi();
+    }
+
+    private void OnSettingsInputModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressUiEvents || !IsLoaded) return;
+        if (SettingsInputModeCombo.SelectedItem is not ComboBoxItem item
+            || item.Tag is not string tag
+            || !Enum.TryParse<CanvasInputMode>(tag, out var mode))
+        {
+            return;
+        }
+
+        _appSettings = _appSettings with { InputMode = mode };
+        PersistAndApplySettings();
+    }
+
+    private void OnEngineEraseCompleted()
+    {
+        if (_appSettings.BackToPenAfterErase
+            && _activeTool is V2ToolMode.EraserWhole or V2ToolMode.EraserPrecision)
+        {
+            SetActiveToolMode(V2ToolMode.Pen);
+        }
     }
 
     private void OnToggleFullScreenClick(object sender, RoutedEventArgs e)
