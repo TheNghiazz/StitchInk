@@ -426,9 +426,22 @@ impl ActiveWetInk {
         self.predicted_tip = tip;
     }
 
-    /// Moves out the committed stroke and live GPU ink/style for O(1) wet-to-dry baking on pen-up.
+    /// Returns true when `gpu_ink` and `gpu_style` cover every point in `stroke.points` (>= 2).
+    pub fn is_gpu_synced(&self) -> bool {
+        self.gpu_ink.is_some()
+            && self.gpu_style.is_some()
+            && self.gpu_points.len() == self.stroke.points.len()
+            && self.stroke.points.len() >= 2
+    }
+
+    /// Moves out the committed stroke and live GPU ink/style for O(1) wet-to-dry baking on pen-up,
+    /// returning `(stroke, None, None)` if unrendered points remain or `< 2` points exist.
     pub fn take_for_dry_bake(self) -> (InkStroke, Option<ID2D1Ink>, Option<ID2D1InkStyle>) {
-        (self.stroke, self.gpu_ink, self.gpu_style)
+        if self.is_gpu_synced() {
+            (self.stroke, self.gpu_ink, self.gpu_style)
+        } else {
+            (self.stroke, None, None)
+        }
     }
 
     pub fn draw(
@@ -783,5 +796,156 @@ mod tests {
         assert!(wet.predicted_tip.is_some());
         wet.invalidate_gpu();
         assert!(wet.predicted_tip.is_none());
+    }
+
+    fn create_warp_d2d_context() -> ID2D1DeviceContext2 {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1CreateFactory, ID2D1Device2, ID2D1Factory3, D2D1_BITMAP_OPTIONS_TARGET,
+            D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+        };
+        use windows::Win32::Graphics::Direct3D::{
+            D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+        };
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+        };
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+
+        let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let mut d3d_dev = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut d3d_dev),
+                None,
+                None,
+            )
+            .expect("D3D11CreateDevice(WARP)");
+        }
+        let d3d_dev = d3d_dev.expect("d3d device");
+        let dxgi_dev: IDXGIDevice = d3d_dev.cast().expect("IDXGIDevice");
+        let factory: ID2D1Factory3 = unsafe {
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).expect("D2D1CreateFactory")
+        };
+        let d2d_dev: ID2D1Device2 =
+            unsafe { factory.CreateDevice(&dxgi_dev).expect("CreateDevice") };
+        let dc = unsafe {
+            d2d_dev
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .expect("CreateDeviceContext")
+        };
+        let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
+        let target = unsafe {
+            dc.CreateBitmap(D2D_SIZE_U { width: 64, height: 64 }, None, 0, &bmp_props)
+                .expect("CreateBitmap")
+        };
+        unsafe {
+            dc.SetTarget(&target);
+        }
+        dc
+    }
+
+    fn test_point(x: f32, y: f32, t: i64) -> InkPoint {
+        InkPoint {
+            x,
+            y,
+            pressure: 0.6,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            timestamp_ms: t,
+        }
+    }
+
+    #[test]
+    fn take_for_dry_bake_drops_stale_gpu_ink_when_points_pushed_after_draw() {
+        let dc = create_warp_d2d_context();
+        let mut cache = InkBrushCache::default();
+
+        // 1) Quick 2-point flick: pen-down draws p0, then pen-up pushes p1 without draw()
+        let stroke_flick = InkStroke {
+            id: "flick".to_string(),
+            pen_kind: PenKind::Ballpoint as u32,
+            color_argb: 0xFF000000,
+            base_width_px: 3.0,
+            opacity: 1.0,
+            pressure_enabled: true,
+            points: vec![test_point(10.0, 10.0, 10)],
+        };
+        let mut wet_flick = ActiveWetInk::new(stroke_flick);
+        unsafe { dc.BeginDraw() };
+        wet_flick
+            .draw(&dc, false, &mut cache)
+            .expect("draw 1-pt wet");
+        unsafe { dc.EndDraw(None, None).expect("EndDraw") };
+        assert!(!wet_flick.is_gpu_synced());
+
+        wet_flick.push_point(test_point(22.0, 14.0, 18));
+        assert!(!wet_flick.is_gpu_synced());
+        let (committed, gpu_ink, gpu_style) = wet_flick.take_for_dry_bake();
+        assert_eq!(committed.points.len(), 2);
+        assert!(gpu_ink.is_none());
+        assert!(gpu_style.is_none());
+
+        // 2) Multi-point stroke: draw() syncs 2 points, extra push_point() invalidates sync
+        let stroke_unsynced = InkStroke {
+            id: "unsynced".to_string(),
+            pen_kind: PenKind::Ballpoint as u32,
+            color_argb: 0xFF000000,
+            base_width_px: 3.0,
+            opacity: 1.0,
+            pressure_enabled: true,
+            points: vec![test_point(10.0, 10.0, 10), test_point(20.0, 12.0, 16)],
+        };
+        let mut wet_unsynced = ActiveWetInk::new(stroke_unsynced);
+        unsafe { dc.BeginDraw() };
+        wet_unsynced
+            .draw(&dc, false, &mut cache)
+            .expect("draw 2-pt wet");
+        unsafe { dc.EndDraw(None, None).expect("EndDraw") };
+        assert!(wet_unsynced.is_gpu_synced());
+
+        wet_unsynced.push_point(test_point(35.0, 16.0, 24));
+        assert!(!wet_unsynced.is_gpu_synced());
+        let (committed, gpu_ink, gpu_style) = wet_unsynced.take_for_dry_bake();
+        assert_eq!(committed.points.len(), 3);
+        assert!(gpu_ink.is_none());
+        assert!(gpu_style.is_none());
+
+        // 3) Fully synced stroke (>= 2 points, drawn up to latest point) preserves O(1) gpu_ink/style
+        let stroke_synced = InkStroke {
+            id: "synced".to_string(),
+            pen_kind: PenKind::Ballpoint as u32,
+            color_argb: 0xFF000000,
+            base_width_px: 3.0,
+            opacity: 1.0,
+            pressure_enabled: true,
+            points: vec![test_point(10.0, 10.0, 10), test_point(24.0, 14.0, 16)],
+        };
+        let mut wet_synced = ActiveWetInk::new(stroke_synced);
+        unsafe { dc.BeginDraw() };
+        wet_synced
+            .draw(&dc, false, &mut cache)
+            .expect("draw synced wet");
+        unsafe { dc.EndDraw(None, None).expect("EndDraw") };
+        assert!(wet_synced.is_gpu_synced());
+        let (committed, gpu_ink, gpu_style) = wet_synced.take_for_dry_bake();
+        assert_eq!(committed.points.len(), 2);
+        assert!(gpu_ink.is_some());
+        assert!(gpu_style.is_some());
     }
 }
