@@ -371,13 +371,13 @@ public partial class MainWindow : Window
 
     private async Task CheckForUpdatesAsync(bool silent)
     {
-        if (_isDownloadingUpdate) return;
+        if (_isClosing || _isDownloadingUpdate) return;
         _updateCts?.Cancel();
         var cts = new CancellationTokenSource();
         _updateCts = cts;
 
         var result = await _autoUpdater.CheckForUpdatesAsync(cts.Token);
-        if (cts.IsCancellationRequested || !IsLoaded) return;
+        if (_isClosing || cts.IsCancellationRequested || !IsLoaded) return;
 
         if (!result.Succeeded)
         {
@@ -435,7 +435,7 @@ public partial class MainWindow : Window
 
     private async void OnInstallUpdateNowClick(object sender, RoutedEventArgs e)
     {
-        if (_pendingUpdate is null || _isDownloadingUpdate) return;
+        if (_isClosing || _pendingUpdate is null || _isDownloadingUpdate) return;
         _isDownloadingUpdate = true;
         BtnUpdateNow.IsEnabled = false;
         BtnUpdateNow.Content = "Đang tải...";
@@ -456,19 +456,21 @@ public partial class MainWindow : Window
             });
 
             string payloadDir = await _autoUpdater.DownloadAndStageUpdateAsync(_pendingUpdate, progress, cts.Token);
-            if (cts.IsCancellationRequested) return;
+            if (_isClosing || cts.IsCancellationRequested) return;
 
             UpdateProgressStatus.Text = "Đang lưu ghi chú & cài đặt bản mới...";
             if (_pages.Count > 0)
                 _dirtyPages.MarkAllDirty(_pages.Count);
             _hasUnsavedChanges = true;
             await SaveCurrentNoteAsync();
+            if (_isClosing) return;
 
             AutoUpdateService.LaunchUpdaterAndRestart(payloadDir);
             Application.Current.Shutdown();
         }
         catch (OperationCanceledException)
         {
+            if (_isClosing) return;
             UpdateProgressPanel.Visibility = Visibility.Collapsed;
             BtnUpdateNow.IsEnabled = true;
             BtnUpdateNow.Content = "Cập nhật ngay";
@@ -476,6 +478,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            if (_isClosing) return;
             MessageBox.Show(
                 this,
                 $"Tải hoặc xác minh bản cập nhật thất bại:\n{ex.Message}",
@@ -1711,12 +1714,15 @@ public partial class MainWindow : Window
 
     private async Task SaveCurrentNoteAsync()
     {
+        if (_isClosing) return;
+
         while (_isSaving && _activeSaveTask is { } existing)
         {
             await existing;
+            if (_isClosing) return;
         }
 
-        if (_isSaving || !_hasUnsavedChanges || _store is null || _manifest is null)
+        if (_isClosing || _isSaving || !_hasUnsavedChanges || _store is null || _manifest is null)
             return;
 
         var saveTask = SaveCurrentNoteCoreAsync();
@@ -1732,24 +1738,27 @@ public partial class MainWindow : Window
         if (_store is null || _manifest is null) return;
 
         _isSaving = true;
-        var dirtyIndices = FlushDirtyPagesFromEngine();
-        _dirtyPages.Clear();
-        _hasUnsavedChanges = false;
-
-        var now = DateTimeOffset.UtcNow;
-        _manifest.UpdatedAtUtc = now;
-        var store = _store;
-        var manifest = SnapshotManifest(_manifest);
-        List<PageModel> pagesToSave = dirtyIndices.Count > 0
-            ? dirtyIndices.Select(i =>
-            {
-                _pages[i].UpdatedAtUtc = now;
-                return SnapshotPageForSave(_pages[i]);
-            }).ToList()
-            : [];
-
+        IReadOnlyList<int> dirtyIndices = Array.Empty<int>();
+        bool flushedAndCleared = false;
         try
         {
+            dirtyIndices = FlushDirtyPagesFromEngine();
+            _dirtyPages.Clear();
+            _hasUnsavedChanges = false;
+            flushedAndCleared = true;
+
+            var now = DateTimeOffset.UtcNow;
+            _manifest.UpdatedAtUtc = now;
+            var store = _store;
+            var manifest = SnapshotManifest(_manifest);
+            List<PageModel> pagesToSave = dirtyIndices.Count > 0
+                ? dirtyIndices.Select(i =>
+                {
+                    _pages[i].UpdatedAtUtc = now;
+                    return SnapshotPageForSave(_pages[i]);
+                }).ToList()
+                : [];
+
             await Task.Run(async () =>
             {
                 await store.SaveManifestAsync(manifest).ConfigureAwait(false);
@@ -1765,9 +1774,12 @@ public partial class MainWindow : Window
         }
         catch
         {
-            foreach (int idx in dirtyIndices)
-                _dirtyPages.MarkDirty(idx);
-            _hasUnsavedChanges = true;
+            if (flushedAndCleared)
+            {
+                foreach (int idx in dirtyIndices)
+                    _dirtyPages.MarkDirty(idx);
+                _hasUnsavedChanges = true;
+            }
             throw;
         }
         finally
@@ -3354,7 +3366,7 @@ public partial class MainWindow : Window
     private async void OnImportPdfClick(object sender, RoutedEventArgs e)
     {
         SidebarPopup.IsOpen = false;
-        if (_store is null || _manifest is null) return;
+        if (_isClosing || _store is null || _manifest is null) return;
 
         var ofd = new OpenFileDialog
         {
@@ -3366,16 +3378,20 @@ public partial class MainWindow : Window
             FocusCanvasDelayed();
             return;
         }
+        if (_isClosing) return;
 
         try
         {
             FlushAllPagesFromEngine();
 
             byte[] pdfBytes = await File.ReadAllBytesAsync(ofd.FileName);
+            if (_isClosing || _store is null || _manifest is null) return;
             string sha256 = await _store.StoreAssetAsync(pdfBytes, ".pdf");
+            if (_isClosing || _store is null || _manifest is null) return;
             string bundledPdfPath = _store.GetAssetPath(sha256, ".pdf");
 
             var pageSizes = await _pdfService.LoadPdfPageSizesAsync(bundledPdfPath);
+            if (_isClosing || _store is null || _manifest is null) return;
             if (pageSizes.Count == 0)
             {
                 MessageBox.Show(this, "File PDF không có trang nào.", "StitchInk v2", MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -3428,10 +3444,12 @@ public partial class MainWindow : Window
             _dirtyPages.MarkAllDirty(_pages.Count);
             MarkDirty();
             await EnsureVisiblePdfBackgroundsAsync(firstInsertedIdx);
+            if (_isClosing) return;
             await SaveCurrentNoteAsync();
         }
         catch (Exception ex)
         {
+            if (_isClosing) return;
             MessageBox.Show(this, $"Không thể thêm PDF: {ex.Message}", "StitchInk v2", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         FocusCanvasDelayed();
@@ -3475,10 +3493,12 @@ public partial class MainWindow : Window
                     return await _pdfService.RenderPageJpegAsync(pdfPath, pdfEntity.PdfPageIndex, lw, lh, ct);
                 });
 
+            if (_isClosing) return;
             MessageBox.Show(this, $"Đã xuất PDF thành công:\n{sfd.FileName}", "StitchInk v2", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         catch (Exception ex)
         {
+            if (_isClosing) return;
             MessageBox.Show(this, $"Lỗi xuất PDF: {ex.Message}", "StitchInk v2", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         FocusCanvasDelayed();
@@ -3508,8 +3528,10 @@ public partial class MainWindow : Window
 
     private async void OnGalleryClick(object sender, RoutedEventArgs e)
     {
+        if (_isClosing) return;
         CloseDismissiblePopups();
         await SaveCurrentNoteAsync();
+        if (_isClosing) return;
 
         string? preferredProject = _manifest is not null
             ? SqliteCatalogDb.ParseFolderPath(_manifest.FolderPath).Project
@@ -3777,6 +3799,7 @@ public partial class MainWindow : Window
         {
             var dirtyIndices = FlushDirtyPagesFromEngine();
             _dirtyPages.Clear();
+            _hasUnsavedChanges = false;
             var now = DateTimeOffset.UtcNow;
             _manifest.UpdatedAtUtc = now;
             manifestSnapshot = SnapshotManifest(_manifest);
@@ -3802,7 +3825,16 @@ public partial class MainWindow : Window
             await ShutdownSaveCoordinator.ExecuteWithTimeoutAsync(async ct =>
             {
                 if (inFlightSave is not null)
-                    await inFlightSave.WaitAsync(ct).ConfigureAwait(false);
+                {
+                    try
+                    {
+                        await inFlightSave.WaitAsync(ct).ConfigureAwait(false);
+                    }
+                    catch (Exception) when (!ct.IsCancellationRequested)
+                    {
+                        // Do not let a failed prior save prevent flushing new dirty pages on shutdown.
+                    }
+                }
 
                 if (needsFlush && store is not null && manifest is not null)
                 {
