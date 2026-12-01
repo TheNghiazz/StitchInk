@@ -119,11 +119,15 @@ public partial class MainWindow : Window
     private readonly List<Button> _penPresetButtons = [];
     private readonly List<Button> _shapeGridButtons = [];
 
+    private readonly DirtyPageTracker _dirtyPages = new();
     private int _activePresetIndex;
     private int _lastAnimatedPresetIndex = -1;
     private int _currentPageIndex;
     private bool _hasUnsavedChanges;
     private bool _isSaving;
+    private bool _isClosing;
+    private bool _closeSaveCompleted;
+    private Task? _activeSaveTask;
     private bool _isAppendingPage;
     private DateTime _lastAutoAppendUtc = DateTime.MinValue;
     private bool _suppressUiEvents;
@@ -231,6 +235,7 @@ public partial class MainWindow : Window
         _autoSaveTimer.Tick += async (_, _) =>
         {
             _autoSaveTimer.Stop();
+            if (_isClosing) return;
             if (IdleDeferralPolicy.EvaluateAutoSaveTick(InkHost.IsInteracting) == AutoSaveTickAction.DeferInteracting)
             {
                 _autoSaveTimer.Interval = TimeSpan.FromSeconds(IdleDeferralPolicy.AutoSaveDeferSeconds);
@@ -246,6 +251,7 @@ public partial class MainWindow : Window
         _thumbRefreshTimer.Tick += (_, _) =>
         {
             _thumbRefreshTimer.Stop();
+            if (_isClosing) return;
             switch (IdleDeferralPolicy.EvaluateThumbnailRefresh(
                         _pagesPaneVisible,
                         InkHost.IsInteracting,
@@ -328,8 +334,11 @@ public partial class MainWindow : Window
         }
         catch
         {
+            if (_isClosing) return;
             await CreateNewNoteAsync("Ghi chú mới");
         }
+
+        if (_isClosing) return;
 
         SyncUiFromState();
         SyncSettingsPopupUi();
@@ -345,7 +354,7 @@ public partial class MainWindow : Window
         try
         {
             await Task.Delay(2500);
-            if (!IsLoaded) return;
+            if (_isClosing || !IsLoaded) return;
             await CheckForUpdatesAsync(silent: true);
         }
         catch
@@ -450,7 +459,8 @@ public partial class MainWindow : Window
             if (cts.IsCancellationRequested) return;
 
             UpdateProgressStatus.Text = "Đang lưu ghi chú & cài đặt bản mới...";
-            FlushAllPagesFromEngine();
+            if (_pages.Count > 0)
+                _dirtyPages.MarkAllDirty(_pages.Count);
             _hasUnsavedChanges = true;
             await SaveCurrentNoteAsync();
 
@@ -542,18 +552,18 @@ public partial class MainWindow : Window
 
     private void OnWindowDismissPopups(object? sender, EventArgs e)
     {
-        if (_suppressSettingsDismissForDialog) return;
+        if (_isClosing || _suppressSettingsDismissForDialog) return;
         CloseDismissiblePopups();
     }
 
     private void OnWindowSizeDismissPopups(object sender, SizeChangedEventArgs e)
     {
-        if (IsLoaded && !_suppressSettingsDismissForDialog) CloseDismissiblePopups();
+        if (!_isClosing && IsLoaded && !_suppressSettingsDismissForDialog) CloseDismissiblePopups();
     }
 
     private void OnThreadFilterMessage(ref MSG msg, ref bool handled)
     {
-        if (handled || !IsLoaded || _suppressSettingsDismissForDialog) return;
+        if (_isClosing || handled || !IsLoaded || _suppressSettingsDismissForDialog) return;
         if (!PopupDismissHelper.IsDismissMessage(msg.message, out bool lParamIsScreenCoords)) return;
         if (!HasOpenDismissiblePopup()) return;
         if (!PopupDismissHelper.TryGetMessageScreenPoint(in msg, lParamIsScreenCoords, out int screenX, out int screenY))
@@ -612,7 +622,7 @@ public partial class MainWindow : Window
 
     private void OnWindowActivated(object? sender, EventArgs e)
     {
-        if (BrowseScreen.Visibility == Visibility.Visible) return;
+        if (_isClosing || BrowseScreen.Visibility == Visibility.Visible) return;
         if (!NoteTitleBox.IsKeyboardFocusWithin && !HasOpenDismissiblePopup())
         {
             FocusCanvasDelayed();
@@ -621,6 +631,7 @@ public partial class MainWindow : Window
 
     private void OnPopupClosed(object? sender, EventArgs e)
     {
+        if (_isClosing) return;
         if (sender is Popup popup
             && IsToggleButtonPopup(popup)
             && popup.PlacementTarget is FrameworkElement target
@@ -635,10 +646,11 @@ public partial class MainWindow : Window
 
     private void FocusCanvasDelayed()
     {
-        if (!IsLoaded || BrowseScreen.Visibility == Visibility.Visible) return;
+        if (_isClosing || !IsLoaded || BrowseScreen.Visibility == Visibility.Visible) return;
         Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
         {
-            if (BrowseScreen.Visibility != Visibility.Visible
+            if (!_isClosing
+                && BrowseScreen.Visibility != Visibility.Visible
                 && !NoteTitleBox.IsKeyboardFocusWithin
                 && !HasOpenDismissiblePopup())
             {
@@ -1335,6 +1347,7 @@ public partial class MainWindow : Window
     private async Task CreateNewNoteAsync(string title, string folderPath = "Default/Chung")
     {
         await SaveCurrentNoteAsync();
+        if (_isClosing) return;
 
         var manifest = new DocumentManifest
         {
@@ -1359,34 +1372,43 @@ public partial class MainWindow : Window
         _pages.Add(page);
         _currentPageIndex = 0;
         _hasUnsavedChanges = false;
+        _dirtyPages.Clear();
 
         await _store.SaveManifestAsync(manifest);
         await _store.SavePageAsync(page);
+        if (_isClosing) return;
         _catalogDb.UpsertNote(manifest, 4096);
 
         LoadAllPagesIntoEngine();
+        _dirtyPages.Clear();
         UpdateHeaderUi();
     }
 
     private async Task OpenNoteByIdAsync(Guid noteId)
     {
         await SaveCurrentNoteAsync();
+        if (_isClosing) return;
 
         string bundleDir = IOPath.Combine(_workspaceRoot, $"{noteId:N}.inknote");
         var store = new DocumentBundleStore(bundleDir);
         var manifest = await store.LoadManifestAsync();
+        if (_isClosing) return;
         if (manifest is null)
         {
             await CreateNewNoteAsync("Ghi chú mới");
             return;
         }
 
-        _pages.Clear();
+        var loadedPages = new List<PageModel>();
         foreach (var pageId in manifest.PageOrder)
         {
             var loaded = await store.LoadPageAsync(pageId);
-            if (loaded is not null) _pages.Add(loaded);
+            if (_isClosing) return;
+            if (loaded is not null) loadedPages.Add(loaded);
         }
+
+        _pages.Clear();
+        _pages.AddRange(loadedPages);
 
         if (_pages.Count == 0)
         {
@@ -1400,8 +1422,10 @@ public partial class MainWindow : Window
         _manifest = manifest;
         _currentPageIndex = 0;
         _hasUnsavedChanges = false;
+        _dirtyPages.Clear();
 
         LoadAllPagesIntoEngine();
+        _dirtyPages.Clear();
         UpdateHeaderUi();
         await EnsureVisiblePdfBackgroundsAsync(0);
     }
@@ -1568,6 +1592,7 @@ public partial class MainWindow : Window
 
     private void ScheduleThumbnailRefresh(int pageIdx)
     {
+        if (_isClosing) return;
         _pendingThumbPageIdx = pageIdx;
         _thumbRefreshTimer.Stop();
         if (IdleDeferralPolicy.ShouldStartThumbnailTimerOnSchedule(_pagesPaneVisible))
@@ -1646,27 +1671,109 @@ public partial class MainWindow : Window
         }
     }
 
+    private IReadOnlyList<int> FlushDirtyPagesFromEngine()
+    {
+        if (_pages.Count == 0 || !InkHost.IsEngineReady)
+            return Array.Empty<int>();
+
+        var dirtyIndices = _dirtyPages.SnapshotDirtyPages(_pages.Count);
+        foreach (int idx in dirtyIndices)
+        {
+            string json = InkHost.ExportPageJson(idx);
+            InkEngineDtos.ApplyRustPayloadJsonToPage(_pages[idx], json);
+        }
+        return dirtyIndices;
+    }
+
+    private static DocumentManifest SnapshotManifest(DocumentManifest source) => new()
+    {
+        Id = source.Id,
+        Title = source.Title,
+        FolderPath = source.FolderPath,
+        Tags = [.. source.Tags],
+        IsFavorite = source.IsFavorite,
+        IsPdfBacked = source.IsPdfBacked,
+        PageOrder = [.. source.PageOrder],
+        DefaultPaper = source.DefaultPaper,
+        CreatedAtUtc = source.CreatedAtUtc,
+        UpdatedAtUtc = source.UpdatedAtUtc
+    };
+
+    private static PageModel SnapshotPageForSave(PageModel source) => new()
+    {
+        Id = source.Id,
+        Label = source.Label,
+        Paper = source.Paper,
+        Layers = [.. source.Layers],
+        Entities = [.. source.Entities],
+        UpdatedAtUtc = source.UpdatedAtUtc
+    };
+
     private async Task SaveCurrentNoteAsync()
     {
-        if (_isSaving || !_hasUnsavedChanges || _store is null || _manifest is null) return;
+        while (_isSaving && _activeSaveTask is { } existing)
+        {
+            await existing;
+        }
+
+        if (_isSaving || !_hasUnsavedChanges || _store is null || _manifest is null)
+            return;
+
+        var saveTask = SaveCurrentNoteCoreAsync();
+        if (!saveTask.IsCompleted)
+        {
+            _activeSaveTask = saveTask;
+        }
+        await saveTask;
+    }
+
+    private async Task SaveCurrentNoteCoreAsync()
+    {
+        if (_store is null || _manifest is null) return;
+
         _isSaving = true;
+        var dirtyIndices = FlushDirtyPagesFromEngine();
+        _dirtyPages.Clear();
+        _hasUnsavedChanges = false;
+
+        var now = DateTimeOffset.UtcNow;
+        _manifest.UpdatedAtUtc = now;
+        var store = _store;
+        var manifest = SnapshotManifest(_manifest);
+        List<PageModel> pagesToSave = dirtyIndices.Count > 0
+            ? dirtyIndices.Select(i =>
+            {
+                _pages[i].UpdatedAtUtc = now;
+                return SnapshotPageForSave(_pages[i]);
+            }).ToList()
+            : [];
+
         try
         {
-            FlushAllPagesFromEngine();
-            await _store.SaveManifestAsync(_manifest);
-            foreach (var pg in _pages)
-                await _store.SavePageAsync(pg);
+            await Task.Run(async () =>
+            {
+                await store.SaveManifestAsync(manifest).ConfigureAwait(false);
+                foreach (var pg in pagesToSave)
+                    await store.SavePageAsync(pg).ConfigureAwait(false);
 
-            long sizeBytes = Directory.Exists(_store.BundleRoot)
-                ? Directory.GetFiles(_store.BundleRoot, "*", SearchOption.AllDirectories)
-                    .Sum(f => new FileInfo(f).Length)
-                : 4096;
-            _catalogDb.UpsertNote(_manifest, sizeBytes);
-            _hasUnsavedChanges = false;
+                long sizeBytes = Directory.Exists(store.BundleRoot)
+                    ? Directory.GetFiles(store.BundleRoot, "*", SearchOption.AllDirectories)
+                        .Sum(f => new FileInfo(f).Length)
+                    : 4096;
+                _catalogDb.UpsertNote(manifest, sizeBytes);
+            });
+        }
+        catch
+        {
+            foreach (int idx in dirtyIndices)
+                _dirtyPages.MarkDirty(idx);
+            _hasUnsavedChanges = true;
+            throw;
         }
         finally
         {
             _isSaving = false;
+            _activeSaveTask = null;
         }
     }
 
@@ -1674,7 +1781,7 @@ public partial class MainWindow : Window
     {
         _hasUnsavedChanges = true;
         _autoSaveTimer.Stop();
-        if (_appSettings.AutoSaveEnabled)
+        if (!_isClosing && _appSettings.AutoSaveEnabled)
         {
             _autoSaveTimer.Interval = IdleDeferralPolicy.GetNormalAutoSaveInterval(_appSettings.AutoSaveIntervalSeconds);
             _autoSaveTimer.Start();
@@ -1687,6 +1794,8 @@ public partial class MainWindow : Window
 
     private void OnEngineSceneChanged(int pageIdx)
     {
+        if (_isClosing) return;
+        _dirtyPages.MarkDirty(pageIdx);
         MarkDirty();
         RefreshUndoRedoButtons();
         ScheduleThumbnailRefresh(pageIdx);
@@ -1694,7 +1803,7 @@ public partial class MainWindow : Window
 
     private async void OnEngineActivePageChanged(int pageIdx)
     {
-        if (pageIdx < 0 || pageIdx >= _pages.Count) return;
+        if (_isClosing || pageIdx < 0 || pageIdx >= _pages.Count) return;
         _currentPageIndex = pageIdx;
         UpdateHeaderUi();
         RefreshPagesSidebarHighlight();
@@ -1704,6 +1813,7 @@ public partial class MainWindow : Window
 
     private void OnEngineZoomChanged(float zoom)
     {
+        if (_isClosing) return;
         // Smoothly auto-hide Pages Sidebar when zooming in closer, and auto-show when zooming back out
         if (zoom > 1.12f && _pagesPaneVisible)
         {
@@ -1726,7 +1836,7 @@ public partial class MainWindow : Window
 
     private async void OnAutoAppendPageRequested()
     {
-        if (_isAppendingPage || _manifest is null) return;
+        if (_isClosing || _isAppendingPage || _manifest is null) return;
         var now = DateTime.UtcNow;
         if ((now - _lastAutoAppendUtc).TotalMilliseconds < 650) return;
 
@@ -1759,6 +1869,7 @@ public partial class MainWindow : Window
             UpdateSinglePageThumbnailVisual(_pages.Count - 1);
             UpdateHeaderUi();
             RefreshPagesSidebarHighlight();
+            _dirtyPages.MarkDirty(_pages.Count - 1);
             MarkDirty();
             await SaveCurrentNoteAsync();
         }
@@ -1770,6 +1881,7 @@ public partial class MainWindow : Window
 
     private void OnTextInsertRequested(TextInsertRequest req)
     {
+        if (_isClosing) return;
         _pendingTextRequest = req;
         var dpi = VisualTreeHelper.GetDpi(this);
         TextInputPopup.HorizontalOffset = Math.Max(8, req.ScreenX / dpi.DpiScaleX);
@@ -1778,6 +1890,7 @@ public partial class MainWindow : Window
         TextInputPopup.IsOpen = true;
         Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
         {
+            if (_isClosing) return;
             InlineTextBox.Focus();
             Keyboard.Focus(InlineTextBox);
         });
@@ -1805,6 +1918,7 @@ public partial class MainWindow : Window
         if (_pendingTextRequest is { } req && !string.IsNullOrWhiteSpace(InlineTextBox.Text))
         {
             InkHost.AddText(req.PageIndex, req.LocalX, req.LocalY, 20f, InlineTextBox.Text.Trim());
+            _dirtyPages.MarkDirty(req.PageIndex);
             MarkDirty();
             RefreshUndoRedoButtons();
         }
@@ -2179,6 +2293,7 @@ public partial class MainWindow : Window
             };
             InkHost.SetPagePaper(i, _pages[i].Paper);
             UpdateSinglePageThumbnailVisual(i);
+            _dirtyPages.MarkDirty(i);
             anyChanged = true;
         }
 
@@ -2240,6 +2355,7 @@ public partial class MainWindow : Window
                 string targetBundle = IOPath.Combine(_workspaceRoot, $"{_manifest.Id:N}.inknote");
                 _store = new DocumentBundleStore(targetBundle);
                 _store.EnsureStructure();
+                _dirtyPages.MarkAllDirty(_pages.Count);
                 _hasUnsavedChanges = true;
                 await SaveCurrentNoteAsync();
             }
@@ -2299,6 +2415,7 @@ public partial class MainWindow : Window
 
     private void OnEngineEraseCompleted()
     {
+        if (_isClosing) return;
         if (_appSettings.BackToPenAfterErase
             && _activeTool is V2ToolMode.EraserWhole or V2ToolMode.EraserPrecision)
         {
@@ -2500,6 +2617,7 @@ public partial class MainWindow : Window
     {
         SelectPopup.IsOpen = false;
         InkHost.DeleteSelection();
+        _dirtyPages.MarkDirty(_currentPageIndex);
         MarkDirty();
         RefreshUndoRedoButtons();
     }
@@ -2512,6 +2630,7 @@ public partial class MainWindow : Window
 
     private void OnEngineSelectionChanged(bool hasSelection, int count)
     {
+        if (_isClosing) return;
         bool changed = _hasActiveSelection != hasSelection;
         _hasActiveSelection = hasSelection;
         BtnSelPaste.IsEnabled = !string.IsNullOrWhiteSpace(_selectionClipboardJson);
@@ -2542,6 +2661,7 @@ public partial class MainWindow : Window
     {
         if (!CopySelectionToClipboard()) return;
         InkHost.DeleteSelection();
+        _dirtyPages.MarkDirty(_currentPageIndex);
         MarkDirty();
         RefreshUndoRedoButtons();
     }
@@ -2582,6 +2702,7 @@ public partial class MainWindow : Window
         float offset = 24f * _pasteCountSinceCopy;
         int idx = Math.Clamp(_currentPageIndex, 0, _pages.Count - 1);
         InkHost.PasteToPageJson(idx, _selectionClipboardJson, offset, offset);
+        _dirtyPages.MarkDirty(idx);
         MarkDirty();
         RefreshUndoRedoButtons();
     }
@@ -2589,6 +2710,7 @@ public partial class MainWindow : Window
     private void OnSelectionCloneClick(object sender, RoutedEventArgs e)
     {
         InkHost.CloneSelection(24f, 24f);
+        _dirtyPages.MarkDirty(_currentPageIndex);
         MarkDirty();
         RefreshUndoRedoButtons();
     }
@@ -2687,6 +2809,7 @@ public partial class MainWindow : Window
         var updated = new RustPagePayloadDto([], dto.Shapes ?? [], nextTexts);
         InkHost.ReplaceSelectionJson(InkEngineDtos.SerializePayload(updated), selectInserted: false);
         RecognizePopup.IsOpen = false;
+        _dirtyPages.MarkDirty(_currentPageIndex);
         MarkDirty();
         RefreshUndoRedoButtons();
     }
@@ -2906,6 +3029,7 @@ public partial class MainWindow : Window
         InkHost.SetPagePaper(idx, _pages[idx].Paper);
         SyncPaperPopupState();
         UpdateSinglePageThumbnailVisual(idx);
+        _dirtyPages.MarkDirty(idx);
         MarkDirty();
     }
 
@@ -2943,6 +3067,7 @@ public partial class MainWindow : Window
             };
             InkHost.SetPagePaper(i, _pages[i].Paper);
             UpdateSinglePageThumbnailVisual(i);
+            _dirtyPages.MarkDirty(i);
             anyChanged = true;
         }
 
@@ -2974,6 +3099,7 @@ public partial class MainWindow : Window
         InkHost.SetPagePaper(idx, _pages[idx].Paper);
         SyncPaperPopupState();
         UpdateSinglePageThumbnailVisual(idx);
+        _dirtyPages.MarkDirty(idx);
         MarkDirty();
     }
 
@@ -2985,6 +3111,7 @@ public partial class MainWindow : Window
         _pages[idx].Paper = _pages[idx].Paper with { LineOpacity = hideBorders ? 0.25f : 0.35f };
         InkHost.SetPagePaper(idx, _pages[idx].Paper);
         UpdateSinglePageThumbnailVisual(idx);
+        _dirtyPages.MarkDirty(idx);
         MarkDirty();
     }
 
@@ -3011,6 +3138,7 @@ public partial class MainWindow : Window
     {
         CloseDismissiblePopups();
         InkHost.Undo();
+        _dirtyPages.MarkDirty(_currentPageIndex);
         MarkDirty();
         RefreshUndoRedoButtons();
         ScheduleThumbnailRefresh(_currentPageIndex);
@@ -3021,6 +3149,7 @@ public partial class MainWindow : Window
     {
         CloseDismissiblePopups();
         InkHost.Redo();
+        _dirtyPages.MarkDirty(_currentPageIndex);
         MarkDirty();
         RefreshUndoRedoButtons();
         ScheduleThumbnailRefresh(_currentPageIndex);
@@ -3033,6 +3162,7 @@ public partial class MainWindow : Window
         ActionsPopup.IsOpen = false;
         if (_pages.Count == 0) return;
         InkHost.ClearPage(_currentPageIndex);
+        _dirtyPages.MarkDirty(_currentPageIndex);
         MarkDirty();
         RefreshUndoRedoButtons();
         ScheduleThumbnailRefresh(_currentPageIndex);
@@ -3046,6 +3176,8 @@ public partial class MainWindow : Window
     private async void OnSaveClick(object sender, RoutedEventArgs e)
     {
         CloseDismissiblePopups();
+        if (_pages.Count > 0 && !_dirtyPages.HasDirtyPages)
+            _dirtyPages.MarkAllDirty(_pages.Count);
         _hasUnsavedChanges = true;
         await SaveCurrentNoteAsync();
         FocusCanvasDelayed();
@@ -3157,6 +3289,7 @@ public partial class MainWindow : Window
         float y = 80f;
 
         InkHost.AddImageBgra(idx, x, y, targetW, targetH, pixels, pxW, pxH);
+        _dirtyPages.MarkDirty(idx);
         MarkDirty();
     }
 
@@ -3292,6 +3425,7 @@ public partial class MainWindow : Window
             LoadAllPagesIntoEngine();
             InkHost.ScrollToPage(firstInsertedIdx);
             UpdateHeaderUi();
+            _dirtyPages.MarkAllDirty(_pages.Count);
             MarkDirty();
             await EnsureVisiblePdfBackgroundsAsync(firstInsertedIdx);
             await SaveCurrentNoteAsync();
@@ -3361,7 +3495,7 @@ public partial class MainWindow : Window
 
     private async void OnTitleLostFocus(object sender, RoutedEventArgs e)
     {
-        if (_manifest is null) return;
+        if (_isClosing || _manifest is null) return;
         string trimmed = NoteTitleBox.Text.Trim();
         if (!string.IsNullOrEmpty(trimmed) && trimmed != _manifest.Title)
         {
@@ -3375,7 +3509,6 @@ public partial class MainWindow : Window
     private async void OnGalleryClick(object sender, RoutedEventArgs e)
     {
         CloseDismissiblePopups();
-        FlushAllPagesFromEngine();
         await SaveCurrentNoteAsync();
 
         string? preferredProject = _manifest is not null
@@ -3425,6 +3558,7 @@ public partial class MainWindow : Window
         if (_manifest is not null && _manifest.Id == noteId)
         {
             _hasUnsavedChanges = false;
+            _dirtyPages.Clear();
             var remaining = _catalogDb.ListNotes();
             if (remaining.Count > 0)
             {
@@ -3439,6 +3573,7 @@ public partial class MainWindow : Window
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (_isClosing) return;
         if (BrowseScreen.Visibility == Visibility.Visible)
         {
             if (e.Key == Key.Escape)
@@ -3469,7 +3604,7 @@ public partial class MainWindow : Window
 
     private bool HandleCanvasShortcutKey(Key key, ModifierKeys modifiers)
     {
-        if (TextInputPopup.IsOpen || RecognizePopup.IsOpen) return false;
+        if (_isClosing || TextInputPopup.IsOpen || RecognizePopup.IsOpen) return false;
 
         if (modifiers == ModifierKeys.Control)
         {
@@ -3477,15 +3612,19 @@ public partial class MainWindow : Window
             {
                 case Key.Z:
                     InkHost.Undo();
+                    _dirtyPages.MarkDirty(_currentPageIndex);
                     MarkDirty();
                     RefreshUndoRedoButtons();
                     return true;
                 case Key.Y:
                     InkHost.Redo();
+                    _dirtyPages.MarkDirty(_currentPageIndex);
                     MarkDirty();
                     RefreshUndoRedoButtons();
                     return true;
                 case Key.S:
+                    if (_pages.Count > 0 && !_dirtyPages.HasDirtyPages)
+                        _dirtyPages.MarkAllDirty(_pages.Count);
                     _hasUnsavedChanges = true;
                     _ = SaveCurrentNoteAsync();
                     return true;
@@ -3504,6 +3643,7 @@ public partial class MainWindow : Window
                     if (_hasActiveSelection && CopySelectionToClipboard())
                     {
                         InkHost.DeleteSelection();
+                        _dirtyPages.MarkDirty(_currentPageIndex);
                         MarkDirty();
                         RefreshUndoRedoButtons();
                         return true;
@@ -3520,6 +3660,7 @@ public partial class MainWindow : Window
                     if (_hasActiveSelection)
                     {
                         InkHost.CloneSelection(24f, 24f);
+                        _dirtyPages.MarkDirty(_currentPageIndex);
                         MarkDirty();
                         RefreshUndoRedoButtons();
                         return true;
@@ -3550,6 +3691,7 @@ public partial class MainWindow : Window
                 if (_hasActiveSelection || IsSelectMode(_activeTool))
                 {
                     InkHost.DeleteSelection();
+                    _dirtyPages.MarkDirty(_currentPageIndex);
                     MarkDirty();
                     RefreshUndoRedoButtons();
                     return true;
@@ -3580,27 +3722,116 @@ public partial class MainWindow : Window
 
     private void OnWindowClosing(object? sender, CancelEventArgs e)
     {
+        if (_closeSaveCompleted) return;
+        if (_isClosing)
+        {
+            e.Cancel = true;
+            return;
+        }
+
+        _isClosing = true;
         ComponentDispatcher.ThreadFilterMessage -= OnThreadFilterMessage;
         _mainHwndSource?.RemoveHook(OnMainWindowWndProc);
         _mainHwndSource = null;
         CloseDismissiblePopups();
-        _pdfLoadCts?.Cancel();
-        _pdfLoadCts?.Dispose();
-        _updateCts?.Cancel();
-        _updateCts?.Dispose();
-        _autoUpdater.Dispose();
+        UpdatePopup.IsOpen = false;
         _autoSaveTimer.Stop();
         _thumbRefreshTimer.Stop();
-        if (_hasUnsavedChanges && _store is not null && _manifest is not null)
+        _pdfLoadCts?.Cancel();
+        _pdfLoadCts?.Dispose();
+        _pdfLoadCts = null;
+        _updateCts?.Cancel();
+        _updateCts?.Dispose();
+        _updateCts = null;
+
+        if (_manifest is not null)
         {
-            FlushAllPagesFromEngine();
-            _store.SaveManifestAsync(_manifest).GetAwaiter().GetResult();
-            foreach (var pg in _pages)
-                _store.SavePageAsync(pg).GetAwaiter().GetResult();
-            _catalogDb.UpsertNote(_manifest, 4096);
+            string trimmedTitle = NoteTitleBox.Text.Trim();
+            if (!string.IsNullOrEmpty(trimmedTitle) && trimmedTitle != _manifest.Title)
+            {
+                _manifest.Title = trimmedTitle;
+                _hasUnsavedChanges = true;
+            }
         }
-        _pdfService.Dispose();
-        _catalogDb.Dispose();
+
+        bool needsFlush = _hasUnsavedChanges && _store is not null && _manifest is not null;
+        Task? inFlightSave = _activeSaveTask;
+
+        if (!needsFlush && (inFlightSave is null || inFlightSave.IsCompleted))
+        {
+            Hide();
+            _autoUpdater.Dispose();
+            _pdfService.Dispose();
+            _catalogDb.Dispose();
+            _closeSaveCompleted = true;
+            return;
+        }
+
+        e.Cancel = true;
+        Hide();
+
+        var store = _store;
+        DocumentManifest? manifestSnapshot = null;
+        List<PageModel> dirtyPagesToSave = [];
+        if (needsFlush && _manifest is not null)
+        {
+            var dirtyIndices = FlushDirtyPagesFromEngine();
+            _dirtyPages.Clear();
+            var now = DateTimeOffset.UtcNow;
+            _manifest.UpdatedAtUtc = now;
+            manifestSnapshot = SnapshotManifest(_manifest);
+            dirtyPagesToSave = dirtyIndices.Select(i =>
+            {
+                _pages[i].UpdatedAtUtc = now;
+                return SnapshotPageForSave(_pages[i]);
+            }).ToList();
+        }
+
+        _ = FinishShutdownAsync(inFlightSave, needsFlush, store, manifestSnapshot, dirtyPagesToSave);
+    }
+
+    private async Task FinishShutdownAsync(
+        Task? inFlightSave,
+        bool needsFlush,
+        DocumentBundleStore? store,
+        DocumentManifest? manifest,
+        List<PageModel> dirtyPagesToSave)
+    {
+        try
+        {
+            await ShutdownSaveCoordinator.ExecuteWithTimeoutAsync(async ct =>
+            {
+                if (inFlightSave is not null)
+                    await inFlightSave.WaitAsync(ct).ConfigureAwait(false);
+
+                if (needsFlush && store is not null && manifest is not null)
+                {
+                    await Task.Run(async () =>
+                    {
+                        await store.SaveManifestAsync(manifest, ct).ConfigureAwait(false);
+                        foreach (var pg in dirtyPagesToSave)
+                            await store.SavePageAsync(pg, ct).ConfigureAwait(false);
+                        _catalogDb.UpsertNote(manifest, 4096);
+                    }, ct).ConfigureAwait(false);
+                }
+            }, TimeSpan.FromMilliseconds(3500));
+        }
+        finally
+        {
+            _hasUnsavedChanges = false;
+            _autoUpdater.Dispose();
+            _pdfService.Dispose();
+            _catalogDb.Dispose();
+            _closeSaveCompleted = true;
+            if (Dispatcher.CheckAccess())
+            {
+                Close();
+            }
+            else
+            {
+                _ = Dispatcher.InvokeAsync(Close);
+            }
+        }
     }
 
     private static Color ParseColorOrDefault(string hex, Color fallback)
