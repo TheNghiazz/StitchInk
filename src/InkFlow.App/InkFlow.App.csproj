@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.26100.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <RootNamespace>InkFlow.App</RootNamespace>
+    <AssemblyName>StitchInk</AssemblyName>
+    <Version>1.0.0.0</Version>
+    <AssemblyTitle>StitchInk</AssemblyTitle>
+    <Product>StitchInk</Product>
+    <Company>Tran The Nghia</Company>
+    <ApplicationIcon>Assets\InkFlowLogo.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Platforms>x64;ARM64</Platforms>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <UseWinUI>true</UseWinUI>
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>true</SelfContained>
+    <SatelliteResourceLanguages>en-US;vi-VN</SatelliteResourceLanguages>
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
+    <ErrorOnDuplicatePublishOutputFiles>false</ErrorOnDuplicatePublishOutputFiles>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.1742" />
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.6.241114003" />
+    <PackageReference Include="Microsoft.Graphics.Win2D" Version="1.3.0" />
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.3.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="Assets\InkFlowLogo.ico">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Assets\InkFlowLogo.png">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\InkFlow.Core\InkFlow.Core.csproj" />
+    <ProjectReference Include="..\InkFlow.Storage\InkFlow.Storage.csproj" />
+    <ProjectReference Include="..\InkFlow.Rendering.Win2D\InkFlow.Rendering.Win2D.csproj" />
+  </ItemGroup>
+
+  <Target Name="PrunePublishClutter" AfterTargets="Publish" Condition="'$(Configuration)' == 'Release' and Exists('$(PublishDir)')">
+    <ItemGroup>
+      <_UnusedPublishPdbs Include="$(PublishDir)**\*.pdb" />
+      <_UnusedPublishDiag Include="$(PublishDir)Microsoft.DiaSymReader.Native.amd64.dll" />
+    </ItemGroup>
+    <Delete Files="@(_UnusedPublishPdbs);@(_UnusedPublishDiag)" />
+    <Exec Command="powershell -NoProfile -Command &quot;$keep = @('assets','en-us','vi-vn','runtimes'); Get-ChildItem -LiteralPath '$([System.IO.Path]::GetFullPath('$(PublishDir)'))' -Directory | Where-Object { $keep -notcontains $_.Name.ToLowerInvariant() } | Remove-Item -Recurse -Force&quot;" />
+  </Target>
+</Project>

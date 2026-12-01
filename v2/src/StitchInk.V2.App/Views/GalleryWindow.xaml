@@ -1,0 +1,83 @@
+<Window x:Class="StitchInk.V2.App.Views.GalleryWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="StitchInk v2 — Thư viện ghi chú"
+        Width="740"
+        Height="520"
+        WindowStartupLocation="CenterOwner"
+        Background="#F8FAFC">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <Grid Grid.Row="0" Margin="0,0,0,12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <Border Grid.Column="0" Background="White" BorderBrush="#CBD5E1" BorderThickness="1" CornerRadius="7">
+                <TextBox x:Name="SearchBox"
+                         Height="34"
+                         VerticalContentAlignment="Center"
+                         Padding="10,0"
+                         FontSize="13"
+                         Background="Transparent"
+                         BorderThickness="0"
+                         TextChanged="OnSearchChanged" />
+            </Border>
+
+            <Button Grid.Column="1"
+                    Style="{StaticResource PrimaryAccentBtn}"
+                    Content="+ Ghi chú mới"
+                    Height="34"
+                    Padding="14,0"
+                    Margin="8,0,0,0"
+                    Click="OnNewNoteClick" />
+
+            <Button Grid.Column="2"
+                    Style="{StaticResource DangerGhostBtn}"
+                    Content="Xóa"
+                    Height="34"
+                    Padding="12,0"
+                    Margin="6,0,0,0"
+                    Click="OnDeleteNoteClick" />
+        </Grid>
+
+        <ListBox x:Name="NotesList"
+                 Grid.Row="1"
+                 BorderBrush="#CBD5E1"
+                 BorderThickness="1"
+                 Background="White"
+                 MouseDoubleClick="OnNotesDoubleClick">
+            <ListBox.ItemTemplate>
+                <DataTemplate>
+                    <Grid Margin="6,6">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel>
+                            <TextBlock Text="{Binding Title}" FontWeight="SemiBold" FontSize="14" Foreground="#0F172A" />
+                            <TextBlock Text="{Binding Subtitle}" FontSize="11" Foreground="#64748B" Margin="0,2,0,0" />
+                        </StackPanel>
+                        <TextBlock Grid.Column="1"
+                                   Text="{Binding UpdatedText}"
+                                   FontSize="11"
+                                   Foreground="#64748B"
+                                   VerticalAlignment="Center" />
+                    </Grid>
+                </DataTemplate>
+            </ListBox.ItemTemplate>
+        </ListBox>
+
+        <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+            <Button Style="{StaticResource PrimaryAccentBtn}" Content="Mở ghi chú" Width="116" Height="34" Margin="0,0,8,0" Click="OnOpenSelectedClick" />
+            <Button Style="{StaticResource StudioToolBtn}" Content="Đóng" Width="84" Height="34" Click="OnCloseClick" />
+        </StackPanel>
+    </Grid>
+</Window>

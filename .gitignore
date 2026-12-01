@@ -1,0 +1,25 @@
+# .NET & C# Build outputs
+bin/
+obj/
+artifacts/
+v2/artifacts/
+*.user
+*.suo
+*.pdb
+*.cache
+*.log
+
+# Rust Build outputs
+target/
+v2/rust/**/target/
+**/*.rs.bk
+
+# Release packages & temp zips
+*.zip
+SHA256SUMS.txt
+
+# IDE & OS
+.vs/
+.vscode/
+Thumbs.db
+Desktop.ini

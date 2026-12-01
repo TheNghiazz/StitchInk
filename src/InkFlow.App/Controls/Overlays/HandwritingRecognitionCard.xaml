@@ -1,0 +1,53 @@
+<UserControl
+    x:Class="InkFlow.App.Controls.Overlays.HandwritingRecognitionCard"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- Restyled to Scrble Ink RecognizerToolbar.xbf (ScrbleBrush_Medium #01579B header + crisp UWP panel) -->
+    <Border Width="372" Background="{ThemeResource SurfaceElevated2Brush}" BorderBrush="{ThemeResource FlyoutBorderBrush}" BorderThickness="1" CornerRadius="4">
+        <StackPanel>
+            <!-- ScrbleBrush_Medium Header Bar -->
+            <Grid Background="{ThemeResource ScrbleBrush_Medium}" Padding="12,8">
+                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                    <FontIcon Glyph="&#xE945;" FontSize="14" Foreground="White" />
+                    <TextBlock Text="Recognizer" FontSize="13" FontWeight="SemiBold" Foreground="White" />
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
+                    <ComboBox x:Name="LanguageCombo" Height="28" FontSize="11" SelectedIndex="0">
+                        <ComboBoxItem Content="English (US)" Tag="en-US" />
+                        <ComboBoxItem Content="Vietnamese (VN)" Tag="vi-VN" />
+                        <ComboBoxItem Content="Japanese (JP)" Tag="ja-JP" />
+                    </ComboBox>
+                    <Button Width="28" Height="28" Padding="0" CornerRadius="4" Background="Transparent" Click="OnCloseClick" ToolTipService.ToolTip="Close">
+                        <FontIcon Glyph="&#xE711;" FontSize="12" Foreground="White" />
+                    </Button>
+                </StackPanel>
+            </Grid>
+
+            <StackPanel Spacing="10" Padding="14,12">
+                <Grid>
+                    <TextBlock x:Name="ConfidenceMetaText" Text="Ready • Edit before replacing" FontSize="11" Foreground="{ThemeResource TextMutedBrush}" VerticalAlignment="Center" />
+                    <ToggleButton x:Name="IgnoreCasingBtn" HorizontalAlignment="Right" Height="24" Padding="8,0" CornerRadius="4" Content="Ignore Capitalization" FontSize="10" Click="OnIgnoreCasingClick" />
+                </Grid>
+
+                <TextBox x:Name="RecognizedTextBox" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="74" FontSize="13" CornerRadius="2" PlaceholderText="Recognized handwriting appears here..." />
+
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Button Grid.Column="0" Height="32" Padding="10,0" CornerRadius="4" Background="{ThemeResource SurfaceSubtleBrush}" Click="OnCopyClick">
+                        <StackPanel Orientation="Horizontal" Spacing="5">
+                            <FontIcon Glyph="&#xE8C8;" FontSize="12" />
+                            <TextBlock Text="Copy to Clipboard" FontSize="11" FontWeight="SemiBold" />
+                        </StackPanel>
+                    </Button>
+                    <Button Grid.Column="1" HorizontalAlignment="Stretch" Height="32" CornerRadius="4" Background="{ThemeResource ScrbleBrush_Medium}" Foreground="White" Click="OnReplaceClick">
+                        <TextBlock Text="Replace with Text" FontSize="11" FontWeight="SemiBold" />
+                    </Button>
+                </Grid>
+            </StackPanel>
+        </StackPanel>
+    </Border>
+</UserControl>

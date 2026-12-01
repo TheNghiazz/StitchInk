@@ -1,0 +1,57 @@
+name: Build & Publish StitchInk v2 Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Setup Rust stable (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build, Run All Unit Tests & Publish StitchInkV2
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if ($tag -match '^v(\d+\.\d+\.\d+)$') {
+            $ver = "$($Matches[1]).0"
+            $csproj = "v2/src/StitchInk.V2.App/StitchInk.V2.App.csproj"
+            (Get-Content $csproj -Raw) -replace '<Version>[^<]+</Version>', "<Version>$ver</Version>" | Set-Content $csproj -Encoding UTF8
+          }
+          powershell -ExecutionPolicy Bypass -File ".\v2\build-v2.ps1"
+
+      - name: Package Release ZIP & SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "release_assets"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $zipPath = Join-Path $stage "StitchInkV2-win-x64.zip"
+          Compress-Archive -Path "v2\artifacts\StitchInkV2\*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  StitchInkV2-win-x64.zip" | Set-Content -Path (Join-Path $stage "SHA256SUMS.txt") -Encoding ASCII
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            ${{ runner.temp }}/release_assets/StitchInkV2-win-x64.zip
+            ${{ runner.temp }}/release_assets/SHA256SUMS.txt

@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RootNamespace>InkFlow.Core</RootNamespace>
+    <AssemblyName>InkFlow.Core</AssemblyName>
+  </PropertyGroup>
+</Project>

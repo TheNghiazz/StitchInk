@@ -1,0 +1,170 @@
+<UserControl
+    x:Class="InkFlow.App.Views.GalleryView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <Grid Background="{ThemeResource SurfaceElevated1Brush}">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="244" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <!-- LEFT SIDEBAR (Scrble Ink Gallery.xaml _ProjectsListPane SystemChromeMediumColor) -->
+        <Border Grid.Column="0" Background="{ThemeResource SurfaceSubtleBrush}" BorderBrush="{ThemeResource HairlineBorderBrush}" BorderThickness="0,0,1,0" Padding="14">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <StackPanel Grid.Row="0" Spacing="10">
+                    <StackPanel Orientation="Horizontal" Spacing="10" Margin="0,2,0,6">
+                        <Border Width="32" Height="32" CornerRadius="4" Background="{ThemeResource ScrbleBrush_Medium}">
+                            <FontIcon Glyph="&#xE929;" FontSize="15" Foreground="White" />
+                        </Border>
+                        <StackPanel VerticalAlignment="Center">
+                            <TextBlock Text="Scrble Gallery" FontSize="15" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                            <TextBlock Text="PROJECTS &amp; NOTES" FontSize="9" FontWeight="SemiBold" Foreground="{ThemeResource TextMutedBrush}" />
+                        </StackPanel>
+                    </StackPanel>
+
+                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" CornerRadius="4" Padding="10,7" Background="{ThemeResource ScrbleBrush_Medium}" Foreground="White" Click="OnFilterFolderClick" Tag="All Notes">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xE8F1;" FontSize="14" />
+                            <TextBlock Text="All Notes" FontSize="12" FontWeight="SemiBold" />
+                        </StackPanel>
+                    </Button>
+                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" CornerRadius="4" Padding="10,7" Background="Transparent" Click="OnFilterFolderClick" Tag="Favorites">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xE734;" FontSize="14" Foreground="{ThemeResource AccentSecondaryBrush}" />
+                            <TextBlock Text="Favorites" FontSize="12" Foreground="{ThemeResource TextSecondaryBrush}" />
+                        </StackPanel>
+                    </Button>
+                    <Button HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" CornerRadius="4" Padding="10,7" Background="Transparent" Click="OnFilterFolderClick" Tag="PDF">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xEA90;" FontSize="14" Foreground="{ThemeResource DangerBrush}" />
+                            <TextBlock Text="PDF Documents" FontSize="12" Foreground="{ThemeResource TextSecondaryBrush}" />
+                        </StackPanel>
+                    </Button>
+
+                    <TextBlock Text="PROJECTS" FontSize="10" FontWeight="SemiBold" Foreground="{ThemeResource TextMutedBrush}" Margin="4,10,0,2" />
+                </StackPanel>
+
+                <!-- Dynamic Folder Tree (only populated from user's real notes) -->
+                <TreeView x:Name="ProjectTree" Grid.Row="1" SelectionMode="Single" ItemInvoked="OnFolderNodeInvoked" />
+
+                <!-- Workspace Path Card -->
+                <Border Grid.Row="2" Background="{ThemeResource SurfaceSubtleBrush}" CornerRadius="8" Padding="10,8" Margin="0,8,0,0">
+                    <StackPanel Spacing="2">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xE753;" FontSize="13" Foreground="{ThemeResource AccentPrimaryBrush}" />
+                            <TextBlock Text="Thư mục dữ liệu" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                        </StackPanel>
+                        <TextBlock x:Name="WorkspacePathText" Text="LocalAppData/StitchInk" FontSize="10" TextTrimming="CharacterEllipsis" Foreground="{ThemeResource TextMutedBrush}" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </Border>
+
+        <!-- MAIN GALLERY CONTENT AREA -->
+        <Grid Grid.Column="1" Padding="24,18">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <!-- Top Header Bar -->
+            <Grid Grid.Row="0" Margin="0,0,0,14">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                    <TextBlock x:Name="BreadcrumbText" Text="Thư viện  ›  Tất cả ghi chú" FontSize="11" Foreground="{ThemeResource TextMutedBrush}" />
+                    <TextBlock x:Name="FolderTitleText" Text="Tất cả ghi chú" FontSize="20" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <TextBox x:Name="GallerySearchBox" Width="300" Height="36" CornerRadius="10" PlaceholderText="Tìm tiêu đề hoặc nội dung ghi chú..." TextChanged="OnSearchChanged" />
+                </StackPanel>
+
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Button x:Name="NewNoteHeaderBtn" Height="36" Padding="14,0" CornerRadius="8" Background="{ThemeResource AccentPrimaryBrush}" Foreground="{ThemeResource OnAccentPrimaryBrush}" Click="OnNewNoteClick">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <FontIcon Glyph="&#xE710;" FontSize="13" />
+                            <TextBlock Text="Tạo ghi chú mới" FontSize="12" FontWeight="SemiBold" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+            </Grid>
+
+            <!-- Multi-Select Contextual Toolbar (ScrbleBrush_Medium #01579B) -->
+            <Border x:Name="SelectionBar" Grid.Row="1" Visibility="Collapsed" Background="{ThemeResource ScrbleBrush_Medium}" CornerRadius="4" Padding="14,8" Margin="0,0,0,14">
+                <Grid>
+                    <TextBlock x:Name="SelectionCountText" Text="0 selected" FontSize="12" FontWeight="SemiBold" Foreground="White" VerticalAlignment="Center" />
+                    <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                        <Button Height="30" Padding="10,0" CornerRadius="4" Background="#22FFFFFF" Foreground="White" Content="Merge Notes" FontSize="11" FontWeight="SemiBold" Click="OnMergeSelectedClick" />
+                        <Button Height="30" Padding="10,0" CornerRadius="4" Background="{ThemeResource DangerBrush}" Foreground="White" Content="Delete" FontSize="11" FontWeight="SemiBold" Click="OnDeleteSelectedClick" />
+                        <Button Height="30" Padding="10,0" CornerRadius="4" Background="Transparent" Foreground="White" Content="Clear" FontSize="11" Click="OnClearSelectionClick" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- Note Cards Grid + Clean Empty State -->
+            <Grid Grid.Row="2">
+                <GridView
+                    x:Name="NotesGridView"
+                    SelectionMode="Multiple"
+                    IsItemClickEnabled="True"
+                    ItemClick="OnNoteCardClicked"
+                    SelectionChanged="OnNotesSelectionChanged">
+                    <GridView.ItemTemplate>
+                        <DataTemplate>
+                            <Border Width="228" Background="{ThemeResource SurfaceElevated1Brush}" BorderBrush="{ThemeResource HairlineBorderBrush}" BorderThickness="1" CornerRadius="12" Padding="12" Margin="6">
+                                <StackPanel Spacing="10">
+                                    <Border Height="134" Background="{ThemeResource PaperSheetDefaultBrush}" BorderBrush="{ThemeResource HairlineBorderBrush}" BorderThickness="1" CornerRadius="6" Padding="10">
+                                        <Grid>
+                                            <StackPanel Spacing="6">
+                                                <TextBlock Text="{Binding Title}" FontSize="11" FontWeight="SemiBold" TextWrapping="Wrap" MaxLines="2" Foreground="{ThemeResource TextPrimaryBrush}" />
+                                                <Border Height="2" Width="110" HorizontalAlignment="Left" Background="{ThemeResource AccentSoftFillBrush}" CornerRadius="2" />
+                                                <Border Height="2" Width="150" HorizontalAlignment="Left" Background="{ThemeResource SurfaceSubtleBrush}" CornerRadius="2" />
+                                            </StackPanel>
+                                            <Border VerticalAlignment="Top" HorizontalAlignment="Right" Background="{ThemeResource AccentPrimaryBrush}" CornerRadius="999" Padding="7,2">
+                                                <TextBlock Text="{Binding BadgeText}" FontSize="9" FontWeight="SemiBold" Foreground="{ThemeResource OnAccentPrimaryBrush}" />
+                                            </Border>
+                                            <TextBlock Text="{Binding FolderPath}" VerticalAlignment="Bottom" FontSize="9" Foreground="{ThemeResource TextMutedBrush}" />
+                                        </Grid>
+                                    </Border>
+
+                                    <StackPanel Spacing="3">
+                                        <TextBlock Text="{Binding Title}" FontSize="13" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Foreground="{ThemeResource TextPrimaryBrush}" />
+                                        <TextBlock Text="{Binding MetaLine}" FontSize="11" Foreground="{ThemeResource TextMutedBrush}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </GridView.ItemTemplate>
+                </GridView>
+
+                <!-- Clean Empty State (0 sample notes) -->
+                <StackPanel x:Name="EmptyStatePanel" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12">
+                    <Border Width="56" Height="56" CornerRadius="16" Background="{ThemeResource SurfaceSubtleBrush}" HorizontalAlignment="Center">
+                        <FontIcon Glyph="&#xE70F;" FontSize="24" Foreground="{ThemeResource AccentPrimaryBrush}" />
+                    </Border>
+                    <TextBlock Text="Chưa có ghi chú nào" FontSize="18" FontWeight="SemiBold" HorizontalAlignment="Center" Foreground="{ThemeResource TextPrimaryBrush}" />
+                    <TextBlock Text="Không gian làm việc StitchInk của bạn đang trống. Tạo ghi chú mới để bắt đầu viết ngay." FontSize="12" HorizontalAlignment="Center" TextAlignment="Center" MaxWidth="360" TextWrapping="Wrap" Foreground="{ThemeResource TextMutedBrush}" />
+                    <Button x:Name="CreateFirstNoteBtn" Height="38" Padding="18,0" CornerRadius="8" HorizontalAlignment="Center" Background="{ThemeResource AccentPrimaryBrush}" Foreground="{ThemeResource OnAccentPrimaryBrush}" Click="OnNewNoteClick">
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <FontIcon Glyph="&#xE710;" FontSize="13" />
+                            <TextBlock Text="Tạo ghi chú đầu tiên" FontSize="13" FontWeight="SemiBold" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Grid>
+    </Grid>
+</UserControl>

@@ -1,0 +1,84 @@
+<ContentDialog
+    x:Class="InkFlow.App.Dialogs.SettingsDialog"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Cài đặt StitchInk"
+    PrimaryButtonText="Lưu cài đặt"
+    CloseButtonText="Đóng"
+    DefaultButton="Primary"
+    CornerRadius="12">
+
+    <StackPanel Width="420" Spacing="14" Padding="0,4,0,0">
+        <!-- Auto-Save 10s Toggle -->
+        <Border Background="{ThemeResource SurfaceSubtleBrush}" CornerRadius="10" Padding="14,12">
+            <Grid>
+                <StackPanel VerticalAlignment="Center" Spacing="2" Margin="0,0,12,0">
+                    <TextBlock Text="Auto-Save (10 giây)" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                    <TextBlock Text="Tự động lưu ghi chú mỗi 10 giây khi có thay đổi" FontSize="11" Foreground="{ThemeResource TextMutedBrush}" TextWrapping="Wrap" />
+                </StackPanel>
+                <ToggleSwitch x:Name="AutoSaveToggle" HorizontalAlignment="Right" MinWidth="0" OnContent="Bật" OffContent="Tắt" />
+            </Grid>
+        </Border>
+
+        <!-- Theme & Touch Inking -->
+        <Border Background="{ThemeResource SurfaceSubtleBrush}" CornerRadius="10" Padding="14,12">
+            <StackPanel Spacing="12">
+                <Grid>
+                    <StackPanel VerticalAlignment="Center" Spacing="2" Margin="0,0,12,0">
+                        <TextBlock Text="Chế độ tối (Dark / Black Paper)" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                        <TextBlock Text="Tự động chuyển giấy đen OKLCH bảo vệ mắt" FontSize="11" Foreground="{ThemeResource TextMutedBrush}" />
+                    </StackPanel>
+                    <ToggleSwitch x:Name="DarkModeToggle" HorizontalAlignment="Right" MinWidth="0" OnContent="Tối" OffContent="Sáng" />
+                </Grid>
+
+                <Border Height="1" Background="{ThemeResource HairlineBorderBrush}" />
+
+                <Grid>
+                    <StackPanel VerticalAlignment="Center" Spacing="2" Margin="0,0,12,0">
+                        <TextBlock Text="Vẽ bằng cảm ứng tay (Touch Inking)" FontSize="13" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                        <TextBlock Text="Tắt để chống tì tay khi dùng bút Stylus" FontSize="11" Foreground="{ThemeResource TextMutedBrush}" />
+                    </StackPanel>
+                    <ToggleSwitch x:Name="TouchInkingToggle" HorizontalAlignment="Right" MinWidth="0" OnContent="Bật" OffContent="Tắt" />
+                </Grid>
+            </StackPanel>
+        </Border>
+
+        <!-- Quick Actions -->
+        <StackPanel Spacing="6">
+            <TextBlock Text="CÔNG CỤ NHANH" FontSize="10" FontWeight="SemiBold" Foreground="{ThemeResource TextMutedBrush}" />
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Button Grid.Column="0" HorizontalAlignment="Stretch" Height="36" CornerRadius="8" Click="OnOpenPaperSetupClick">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xE80A;" FontSize="13" />
+                        <TextBlock Text="Mẫu giấy" FontSize="12" />
+                    </StackPanel>
+                </Button>
+                <Button Grid.Column="1" HorizontalAlignment="Stretch" Height="36" CornerRadius="8" Click="OnOpenExportClick">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xE72D;" FontSize="13" />
+                        <TextBlock Text="Xuất PDF" FontSize="12" />
+                    </StackPanel>
+                </Button>
+                <Button Grid.Column="2" HorizontalAlignment="Stretch" Height="36" CornerRadius="8" Click="OnSaveNowClick">
+                    <StackPanel Orientation="Horizontal" Spacing="6">
+                        <FontIcon Glyph="&#xE74E;" FontSize="13" />
+                        <TextBlock Text="Lưu ngay" FontSize="12" />
+                    </StackPanel>
+                </Button>
+            </Grid>
+        </StackPanel>
+
+        <!-- Workspace & Credits -->
+        <Border BorderBrush="{ThemeResource HairlineBorderBrush}" BorderThickness="0,1,0,0" Padding="0,10,0,0">
+            <StackPanel Spacing="3">
+                <TextBlock x:Name="WorkspacePathText" FontSize="10" Foreground="{ThemeResource TextMutedBrush}" TextTrimming="CharacterEllipsis" />
+                <TextBlock Text="StitchInk v1.0  •  Tran The Nghia" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource TextSecondaryBrush}" />
+            </StackPanel>
+        </Border>
+    </StackPanel>
+</ContentDialog>

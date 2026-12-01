@@ -1,0 +1,34 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PlatformTarget>x64</PlatformTarget>
+    <Platforms>x64</Platforms>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <AssemblyName>StitchInkV2</AssemblyName>
+    <RootNamespace>StitchInk.V2.App</RootNamespace>
+    <Version>2.0.0.0</Version>
+    <Product>StitchInk v2</Product>
+    <Company>Tran The Nghia</Company>
+    <ApplicationIcon>..\..\..\src\InkFlow.App\Assets\InkFlowLogo.ico</ApplicationIcon>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <SatelliteResourceLanguages>en-US;vi-VN</SatelliteResourceLanguages>
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <DebugSymbols Condition="'$(Configuration)' == 'Release'">false</DebugSymbols>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\src\InkFlow.Core\InkFlow.Core.csproj" />
+    <ProjectReference Include="..\..\..\src\InkFlow.Storage\InkFlow.Storage.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\..\rust\ink_engine\target\release\ink_engine.dll" Condition="Exists('..\..\rust\ink_engine\target\release\ink_engine.dll')">
+      <Link>ink_engine.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+</Project>

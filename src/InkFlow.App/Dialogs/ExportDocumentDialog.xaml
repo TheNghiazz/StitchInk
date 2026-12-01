@@ -1,0 +1,79 @@
+<ContentDialog
+    x:Class="InkFlow.App.Dialogs.ExportDocumentDialog"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Export Document"
+    PrimaryButtonText="Export PDF"
+    CloseButtonText="Cancel"
+    DefaultButton="Primary"
+    PrimaryButtonClick="OnPrimaryButtonClick">
+
+    <!-- Matches Stitch Screen 6: Vector PDF Export Modal -->
+    <StackPanel Width="460" Spacing="14" Padding="0,6,0,0">
+        <TextBlock Text="Export high-fidelity vector curves and original searchable typography" FontSize="12" Foreground="{ThemeResource TextMutedBrush}" />
+
+        <!-- Format Tabs -->
+        <Border Background="{ThemeResource SurfaceSubtleBrush}" CornerRadius="10" Padding="4">
+            <Grid ColumnSpacing="4">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <Button x:Name="TabPdfBtn" Grid.Column="0" HorizontalAlignment="Stretch" Height="32" CornerRadius="8" Content="Vector PDF" FontSize="12" FontWeight="SemiBold" Click="OnFormatTabClick" Tag="VectorPdf" />
+                <Button x:Name="TabPngBtn" Grid.Column="1" HorizontalAlignment="Stretch" Height="32" CornerRadius="8" Content="High-Res PNG" FontSize="12" Click="OnFormatTabClick" Tag="HighResPng" />
+                <Button x:Name="TabBackupBtn" Grid.Column="2" HorizontalAlignment="Stretch" Height="32" CornerRadius="8" Content="InkNote Backup" FontSize="12" Click="OnFormatTabClick" Tag="InkNoteBackup" />
+            </Grid>
+        </Border>
+
+        <!-- Page Range Selector -->
+        <StackPanel Spacing="6">
+            <TextBlock Text="PAGE RANGE" FontSize="10" FontWeight="SemiBold" Foreground="{ThemeResource TextMutedBrush}" />
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <RadioButton x:Name="RangeAllRadio" Grid.Column="0" Content="All Pages" IsChecked="True" Checked="OnRangeChanged" />
+                <RadioButton x:Name="RangeCurrentRadio" Grid.Column="1" Content="Current Page" Checked="OnRangeChanged" />
+                <RadioButton x:Name="RangeCustomRadio" Grid.Column="2" Content="Custom" Checked="OnRangeChanged" />
+            </Grid>
+            <TextBox x:Name="CustomRangeBox" PlaceholderText="e.g. 1-5, 8" Visibility="Collapsed" TextChanged="OnCustomRangeChanged" />
+        </StackPanel>
+
+        <!-- Vector Fidelity & Print Adaptation Switches -->
+        <StackPanel Spacing="8">
+            <TextBlock Text="VECTOR FIDELITY &amp; PRINT ADAPTATION" FontSize="10" FontWeight="SemiBold" Foreground="{ThemeResource TextMutedBrush}" />
+            <Grid>
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="Preserve Vector Ink &amp; PDF Text" FontSize="12" FontWeight="SemiBold" />
+                    <TextBlock Text="Infinite zoom curves &amp; searchable typography" FontSize="10" Foreground="{ThemeResource TextMutedBrush}" />
+                </StackPanel>
+                <ToggleSwitch x:Name="PreserveVectorSwitch" HorizontalAlignment="Right" MinWidth="0" OnContent="" OffContent="" IsOn="True" />
+            </Grid>
+            <Grid>
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="Include Paper Background &amp; Grid" FontSize="12" FontWeight="SemiBold" />
+                    <TextBlock Text="Renders procedural ruled/grid backdrop" FontSize="10" Foreground="{ThemeResource TextMutedBrush}" />
+                </StackPanel>
+                <ToggleSwitch x:Name="IncludeBgSwitch" HorizontalAlignment="Right" MinWidth="0" OnContent="" OffContent="" IsOn="True" />
+            </Grid>
+            <Grid>
+                <StackPanel VerticalAlignment="Center">
+                    <TextBlock Text="Adapt Black Paper to Light for Printing" FontSize="12" FontWeight="SemiBold" />
+                    <TextBlock Text="Inverts obsidian paper to archival white to save ink" FontSize="10" Foreground="{ThemeResource TextMutedBrush}" />
+                </StackPanel>
+                <ToggleSwitch x:Name="AdaptLightSwitch" HorizontalAlignment="Right" MinWidth="0" OnContent="" OffContent="" IsOn="False" />
+            </Grid>
+        </StackPanel>
+
+        <!-- Output Size Estimate Pill -->
+        <Border Background="{ThemeResource SurfaceSubtleBrush}" CornerRadius="8" Padding="12,8">
+            <Grid>
+                <TextBlock x:Name="EstimateSizeText" Text="Est. size: ~48 KB (Vector PDF)" FontSize="11" FontWeight="SemiBold" Foreground="{ThemeResource AccentPrimaryBrush}" VerticalAlignment="Center" />
+                <TextBlock Text="DirectPrint &amp; Archival Ready" FontSize="10" HorizontalAlignment="Right" Foreground="{ThemeResource TextMutedBrush}" VerticalAlignment="Center" />
+            </Grid>
+        </Border>
+    </StackPanel>
+</ContentDialog>

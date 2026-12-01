@@ -1,0 +1,88 @@
+<UserControl
+    x:Class="InkFlow.App.Controls.Flyouts.PenPropertiesFlyout"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:canvas="using:Microsoft.Graphics.Canvas.UI.Xaml">
+
+    <!-- Restyled to Scrble Ink ColoSizeFlyout.xbf (SectionHeading 16-18px, circular 44px nib buttons, BlueSlider) -->
+    <Border Width="288" Background="{ThemeResource SurfaceElevated2Brush}" BorderBrush="{ThemeResource FlyoutBorderBrush}" BorderThickness="1" CornerRadius="4" Padding="16,14">
+        <StackPanel Spacing="12">
+            <!-- PEN TYPE SELECTOR -->
+            <StackPanel Spacing="8">
+                <Grid>
+                    <TextBlock Text="Pen" Style="{StaticResource SectionHeadingStyle}" />
+                    <TextBlock x:Name="ActivePenNameText" Text="Bút mực" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource AccentPrimaryBrush}" FontWeight="SemiBold" />
+                </Grid>
+
+                <Grid ColumnSpacing="2">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+
+                    <Button x:Name="NibBallpointBtn" Grid.Column="0" Width="40" Height="40" Padding="0" CornerRadius="999" HorizontalAlignment="Center" Click="OnNibClick" Tag="Ballpoint" ToolTipService.ToolTip="Pen (Ballpoint)">
+                        <Path x:Name="NibBallpointIcon" Width="17" Height="17" Stretch="Uniform" StrokeThickness="1.6" Data="M4,2 L14,2 L14,6 L11,13 L10,16 L8,16 L7,13 L4,6 Z M4,6 L14,6" />
+                    </Button>
+
+                    <Button x:Name="NibPencilBtn" Grid.Column="1" Width="40" Height="40" Padding="0" CornerRadius="999" HorizontalAlignment="Center" Click="OnNibClick" Tag="Pencil" ToolTipService.ToolTip="Pencil">
+                        <Path x:Name="NibPencilIcon" Width="17" Height="17" Stretch="Uniform" StrokeThickness="1.6" Data="M5,2 L13,2 L13,6 L9,16 L5,6 Z M5,6 L7.5,8 L10.5,8 L13,6" />
+                    </Button>
+
+                    <Button x:Name="NibFountainBtn" Grid.Column="2" Width="40" Height="40" Padding="0" CornerRadius="999" HorizontalAlignment="Center" Click="OnNibClick" Tag="Fountain" ToolTipService.ToolTip="Fountain Pen">
+                        <Path x:Name="NibFountainIcon" Width="17" Height="17" Stretch="Uniform" StrokeThickness="1.6" Data="M6,2 L12,2 L14,8 L9,16 L4,8 Z M9,9 L9,16" />
+                    </Button>
+
+                    <Button x:Name="NibCalligraphyBtn" Grid.Column="3" Width="40" Height="40" Padding="0" CornerRadius="999" HorizontalAlignment="Center" Click="OnNibClick" Tag="Calligraphy" ToolTipService.ToolTip="Calligraphy Pen">
+                        <Path x:Name="NibCalligraphyIcon" Width="17" Height="17" Stretch="Uniform" StrokeThickness="1.6" Data="M4,2 L14,2 L14,6 L11,12 L11,15 L7,15 L7,12 L4,6 Z M4,6 L14,6 M7,12 L11,12" />
+                    </Button>
+
+                    <Button x:Name="NibHighlighterRoundBtn" Grid.Column="4" Width="40" Height="40" Padding="0" CornerRadius="999" HorizontalAlignment="Center" Click="OnNibClick" Tag="HighlighterRound" ToolTipService.ToolTip="Round Highlighter">
+                        <Path x:Name="NibHighlighterRoundIcon" Width="17" Height="17" Stretch="Uniform" StrokeThickness="1.6" Data="M5,2 L13,2 L13,7 L11,12 A2,2 0 0 1 7,12 L5,7 Z M5,7 L13,7" />
+                    </Button>
+
+                    <Button x:Name="NibHighlighterBtn" Grid.Column="5" Width="40" Height="40" Padding="0" CornerRadius="999" HorizontalAlignment="Center" Click="OnNibClick" Tag="HighlighterChisel" ToolTipService.ToolTip="Squared Highlighter">
+                        <Path x:Name="NibHighlighterIcon" Width="17" Height="17" Stretch="Uniform" StrokeThickness="1.6" Data="M4,2 L14,2 L14,6 L12,11 L12,14 L6,16 L6,11 L4,6 Z M4,6 L14,6" />
+                    </Button>
+                </Grid>
+            </StackPanel>
+
+            <!-- COLOR PALETTE -->
+            <StackPanel Spacing="8">
+                <TextBlock Text="Color" Style="{StaticResource SectionHeadingStyle}" />
+                <Grid x:Name="SwatchGrid" RowSpacing="8" ColumnSpacing="6" />
+
+                <Border x:Name="CustomColorPanel" Visibility="Collapsed" Background="{ThemeResource SurfaceSubtleBrush}" CornerRadius="4" Padding="8">
+                    <StackPanel Spacing="6">
+                        <ColorPicker x:Name="CustomColorPicker" IsColorSliderVisible="True" IsAlphaEnabled="False" IsColorChannelTextInputVisible="False" IsHexInputVisible="True" ColorChanged="OnCustomColorChanged" />
+                        <Button Content="Ok" HorizontalAlignment="Right" Height="28" Padding="14,0" CornerRadius="4" Background="{ThemeResource ScrbleBrush_Medium}" Foreground="White" Click="OnCloseCustomColorClick" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+
+            <!-- SIZE (Preview + Slider) -->
+            <StackPanel Spacing="6">
+                <Grid>
+                    <TextBlock Text="Size" Style="{StaticResource SectionHeadingStyle}" />
+                    <TextBlock x:Name="WidthReadoutText" Text="1.0 mm" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource TextSecondaryBrush}" />
+                </Grid>
+                <Border Background="{ThemeResource SurfaceElevated1Brush}" BorderBrush="{ThemeResource HairlineBorderBrush}" BorderThickness="1" CornerRadius="2" Height="46" Padding="4,2">
+                    <canvas:CanvasControl x:Name="LivePreviewCanvas" Draw="OnLivePreviewDraw" />
+                </Border>
+                <Slider x:Name="WidthSlider" Minimum="0.3" Maximum="12.0" StepFrequency="0.1" Value="1.0" ValueChanged="OnWidthSliderChanged" />
+            </StackPanel>
+
+            <!-- OPACITY -->
+            <StackPanel Spacing="4">
+                <Grid>
+                    <TextBlock Text="Opacity" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource TextPrimaryBrush}" />
+                    <TextBlock x:Name="OpacityReadoutText" Text="100%" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Right" Foreground="{ThemeResource AccentPrimaryBrush}" />
+                </Grid>
+                <Slider x:Name="OpacitySlider" Minimum="15" Maximum="100" StepFrequency="5" Value="100" ValueChanged="OnOpacitySliderChanged" />
+            </StackPanel>
+        </StackPanel>
+    </Border>
+</UserControl>

@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="utf-8"?>
+<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3" xmlns:winrtv1="urn:schemas-microsoft-com:winrt.v1">
+  <assemblyIdentity version="1.0.0.0" name="StitchInk"/>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
+  <asmv3:file name="Microsoft.Graphics.Canvas.dll">
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Brushes.CanvasImageBrush" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Brushes.CanvasLinearGradientBrush" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Brushes.CanvasRadialGradientBrush" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Brushes.CanvasSolidColorBrush" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.CanvasBitmap" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.CanvasCommandList" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.CanvasDevice" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.CanvasImage" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.CanvasRenderTarget" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.CanvasSpriteBatch" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.CanvasSwapChain" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.CanvasVirtualBitmap" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.AlphaMaskEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.ArithmeticCompositeEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.AtlasEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.BlendEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.BorderEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.BrightnessEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.ChromaKeyEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.ColorManagementEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.ColorManagementProfile" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.ColorMatrixEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.ColorSourceEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.CompositeEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.ContrastEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.ConvolveMatrixEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.CropEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.CrossFadeEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.DirectionalBlurEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.DiscreteTransferEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.DisplacementMapEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.DistantDiffuseEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.DistantSpecularEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.DpiCompensationEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.EdgeDetectionEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.EffectTransferTable3D" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.EmbossEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.ExposureEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.GammaTransferEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.GaussianBlurEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.GrayscaleEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.HighlightsAndShadowsEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.HueRotationEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.HueToRgbEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.InvertEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.LinearTransferEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.LuminanceToAlphaEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.MorphologyEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.OpacityEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.OpacityMetadataEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.PixelShaderEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.PointDiffuseEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.PointSpecularEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.PosterizeEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.PremultiplyEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.RgbToHueEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.SaturationEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.ScaleEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.SepiaEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.ShadowEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.SharpenEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.SpotDiffuseEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.SpotSpecularEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.StraightenEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.TableTransfer3DEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.TableTransferEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.TemperatureAndTintEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.TileEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.TintEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.Transform2DEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.Transform3DEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.TurbulenceEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.UnPremultiplyEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Effects.VignetteEffect" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Geometry.CanvasCachedGeometry" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Geometry.CanvasGeometry" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Geometry.CanvasGradientMesh" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Geometry.CanvasPathBuilder" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Geometry.CanvasStrokeStyle" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Printing.CanvasPrintDocument" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Svg.CanvasSvgDocument" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Text.CanvasFontSet" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Text.CanvasNumberSubstitution" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Text.CanvasTextAnalyzer" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Text.CanvasTextFormat" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Text.CanvasTextLayout" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Text.CanvasTextRenderingParameters" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.Text.CanvasTypography" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.UI.CanvasCreateResourcesEventArgs" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.UI.Composition.CanvasComposition" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.UI.Xaml.CanvasAnimatedControl" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.UI.Xaml.CanvasAnimatedDrawEventArgs" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.UI.Xaml.CanvasAnimatedUpdateEventArgs" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.UI.Xaml.CanvasControl" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.UI.Xaml.CanvasDrawEventArgs" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.UI.Xaml.CanvasImageSource" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.UI.Xaml.CanvasSwapChainPanel" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.UI.Xaml.CanvasVirtualControl" threadingModel="both" />
+    <winrtv1:activatableClass name="Microsoft.Graphics.Canvas.UI.Xaml.CanvasVirtualImageSource" threadingModel="both" />
+  </asmv3:file>
+</assembly>

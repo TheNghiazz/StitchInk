@@ -1,0 +1,3014 @@
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+using InkFlow.Core.Models;
+using InkFlow.Storage.Bundle;
+using InkFlow.Storage.Database;
+using InkFlow.Storage.Export;
+using Microsoft.Win32;
+using StitchInk.V2.App.Controls;
+using StitchInk.V2.App.Native;
+using StitchInk.V2.App.Services;
+using StitchInk.V2.App.Views;
+using IOPath = System.IO.Path;
+
+namespace StitchInk.V2.App;
+
+public partial class MainWindow : Window
+{
+    private static readonly string[] SwatchHexes =
+    [
+        // Row 1: Black -> White -> Grayscale (matches Scrble Ink Pen Color palette)
+        "#000000", "#FFFFFF", "#D4D4D8", "#A1A1AA", "#71717A", "#52525B",
+        // Row 2: Crimson -> Red -> Oranges -> Yellows
+        "#9D174D", "#EE0000", "#F94E00", "#FFA200", "#FFD500", "#FFF200",
+        // Row 3: Greens -> Teal -> Cyan -> Blue -> Indigo
+        "#9EE600", "#1AD400", "#008045", "#00A6CE", "#0052EB", "#4800B8",
+        // Row 4: Violets -> Peach -> Browns
+        "#6B00C2", "#58007A", "#FAD2B8", "#BA8E68", "#7E471E", "#542F1E",
+        // Row 5: Pastels / Neon highlighters (slot #30 is the rainbow custom picker button)
+        "#FA88FF", "#FFC98A", "#FFFF24", "#3DFF58", "#2CF5FF"
+    ];
+
+    private sealed record ShapeGridDescriptor(bool IsText, ShapeKind Kind, bool Filled, string Label);
+    private sealed record PaperPresetDescriptor(string Key, string Label, PaperPattern Pattern, float SpacingMm, bool BlueAccent);
+
+    private readonly string _workspaceRoot;
+    private readonly SqliteCatalogDb _catalogDb;
+    private readonly PdfBackgroundService _pdfService = new();
+    private readonly AutoUpdateService _autoUpdater = new();
+    private readonly DispatcherTimer _autoSaveTimer;
+    private readonly DispatcherTimer _thumbRefreshTimer;
+    private UpdateReleaseInfo? _pendingUpdate;
+    private CancellationTokenSource? _updateCts;
+    private bool _isDownloadingUpdate;
+
+    private DocumentBundleStore? _store;
+    private DocumentManifest? _manifest;
+    private readonly List<PageModel> _pages = [];
+    private readonly HashSet<int> _uploadedPdfPages = [];
+    private readonly Dictionary<int, BitmapSource> _pageThumbPdfBg = [];
+    private readonly List<(Border RowBorder, TextBlock NumText, Image ThumbImage)> _pageThumbRows = [];
+    private readonly List<(Border TileBorder, PaperPresetDescriptor Preset)> _paperTiles = [];
+    private int _pendingThumbPageIdx = -1;
+    private bool _pagesPaneVisible = true;
+    private readonly List<PenProfile> _penPresets;
+    private readonly List<Button> _penPresetButtons = [];
+    private readonly List<Button> _shapeGridButtons = [];
+
+    private int _activePresetIndex;
+    private int _lastAnimatedPresetIndex = -1;
+    private int _currentPageIndex;
+    private bool _hasUnsavedChanges;
+    private bool _isSaving;
+    private bool _isAppendingPage;
+    private DateTime _lastAutoAppendUtc = DateTime.MinValue;
+    private bool _suppressUiEvents;
+
+    private V2ToolMode _activeTool = V2ToolMode.Pen;
+    private bool _eraserWholeStroke = true; // Default: Stroke Eraser
+    private bool _selectLasso = true;       // Default: Lasso
+    private float _eraserRadiusPx = 14f;
+    private bool _rulerVisible;
+    private bool _isFullScreen;
+    private WindowStyle _savedWindowStyle = WindowStyle.SingleBorderWindow;
+    private WindowState _savedWindowState = WindowState.Normal;
+    private ShapeKind _activeShapeKind = ShapeKind.Line;
+    private bool _activeShapeFilled;
+    private bool _penSliderOpacityMode;
+    private Button? _rainbowCustomColorBtn;
+    private TextInsertRequest? _pendingTextRequest;
+    private CancellationTokenSource? _pdfLoadCts;
+    private string? _selectionClipboardJson;
+    private int _pasteCountSinceCopy;
+    private bool _hasActiveSelection;
+    private List<RustInkStrokeDto> _recognizeSourceStrokes = [];
+
+    private PenProfile ActivePen
+    {
+        get => _penPresets[_activePresetIndex];
+        set => _penPresets[_activePresetIndex] = value with { PressureEnabled = true };
+    }
+
+    public MainWindow()
+    {
+        InitializeComponent();
+
+        _penPresets =
+        [
+            new("Bút mực đen", PenKind.Fountain, "#111827", 0.9f, true, false, 1.0f),
+            new("Bút bi đỏ", PenKind.Ballpoint, "#DC2626", 0.8f, true, false, 1.0f),
+            new("Bút bi xanh", PenKind.Ballpoint, "#2563EB", 0.9f, true, false, 1.0f),
+            new("HL Xanh lá", PenKind.HighlighterRound, "#22C55E", 6.0f, true, false, 0.42f),
+            new("HL Đỏ", PenKind.HighlighterRound, "#EF4444", 6.0f, true, false, 0.42f),
+            new("HL Vàng chanh", PenKind.HighlighterRound, "#84CC16", 6.0f, true, false, 0.42f),
+            new("HL Xanh ngọc", PenKind.HighlighterRound, "#22D3EE", 6.0f, true, false, 0.42f),
+            new("Bút chì", PenKind.Pencil, "#374151", 1.1f, true, false, 0.86f),
+            new("Calligraphy xanh", PenKind.Calligraphy, "#0B5CAD", 1.6f, true, false, 1.0f)
+        ];
+
+        string appData = IOPath.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "StitchInkV2");
+        _workspaceRoot = IOPath.Combine(appData, "Workspaces");
+        Directory.CreateDirectory(_workspaceRoot);
+        _catalogDb = new SqliteCatalogDb(IOPath.Combine(appData, "catalog.db"));
+
+        BuildColorSwatches();
+        BuildPenPresetStrip();
+        BuildShapesGrid();
+        BuildPaperPresetTiles();
+        BuildPaperBgColorSwatches();
+
+        InkHost.SceneChanged += OnEngineSceneChanged;
+        InkHost.ActivePageChanged += OnEngineActivePageChanged;
+        InkHost.AutoAppendPageRequested += OnAutoAppendPageRequested;
+        InkHost.TextInsertRequested += OnTextInsertRequested;
+        InkHost.ZoomChanged += OnEngineZoomChanged;
+        InkHost.SelectionChanged += OnEngineSelectionChanged;
+        InkHost.AcceleratorKeyDown += HandleCanvasShortcutKey;
+        Loaded += OnWindowLoaded;
+
+        BrowseScreen.Initialize(_catalogDb, _workspaceRoot, _pdfService);
+        BrowseScreen.BackRequested += CloseBrowseScreen;
+        BrowseScreen.OpenNoteRequested += async noteId =>
+        {
+            CloseBrowseScreen();
+            await OpenNoteByIdAsync(noteId);
+            FocusCanvasDelayed();
+        };
+        BrowseScreen.CreateNewNoteRequested += async (folderPath, title) =>
+        {
+            CloseBrowseScreen();
+            await CreateNewNoteAsync(title, folderPath);
+            FocusCanvasDelayed();
+        };
+        BrowseScreen.RenameNoteRequested += async (noteId, newTitle) =>
+        {
+            await RenameNoteByIdAsync(noteId, newTitle);
+        };
+        BrowseScreen.DeleteNoteRequested += DeleteNoteById;
+
+        _autoSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(900) };
+        _autoSaveTimer.Tick += async (_, _) =>
+        {
+            _autoSaveTimer.Stop();
+            await SaveCurrentNoteAsync();
+        };
+
+        _thumbRefreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(420) };
+        _thumbRefreshTimer.Tick += (_, _) =>
+        {
+            _thumbRefreshTimer.Stop();
+            if (_pendingThumbPageIdx >= 0 && _pendingThumbPageIdx < _pages.Count && InkHost.IsEngineReady)
+            {
+                int idx = _pendingThumbPageIdx;
+                string json = InkHost.ExportPageJson(idx);
+                InkEngineDtos.ApplyRustPayloadJsonToPage(_pages[idx], json);
+                UpdateSinglePageThumbnailVisual(idx);
+            }
+            _pendingThumbPageIdx = -1;
+        };
+    }
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        TryApplyWin11LightTitleBar();
+    }
+
+    private void TryApplyWin11LightTitleBar()
+    {
+        try
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return;
+            const int DwmwaCaptionColor = 35;
+            const int DwmwaTextColor = 36;
+            const int DwmwaBorderColor = 34;
+            int whiteBgr = 0x00FFFFFF;   // #FFFFFF matching Top Toolbar
+            int textBgr = 0x002A170F;    // #0F172A in COLORREF (0x00BBGGRR)
+            int borderBgr = 0x00E8E2DC;  // Subtle neutral border
+            _ = DwmSetWindowAttribute(hwnd, DwmwaCaptionColor, ref whiteBgr, sizeof(int));
+            _ = DwmSetWindowAttribute(hwnd, DwmwaTextColor, ref textBgr, sizeof(int));
+            _ = DwmSetWindowAttribute(hwnd, DwmwaBorderColor, ref borderBgr, sizeof(int));
+        }
+        catch
+        {
+            // Older Windows 10 builds ignore DWMWA_CAPTION_COLOR gracefully
+        }
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    private async void OnWindowLoaded(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var notes = _catalogDb.ListNotes();
+            if (notes.Count > 0)
+            {
+                await OpenNoteByIdAsync(notes[0].Id);
+            }
+            else
+            {
+                await CreateNewNoteAsync("Ghi chú mới");
+            }
+        }
+        catch
+        {
+            await CreateNewNoteAsync("Ghi chú mới");
+        }
+
+        SyncUiFromState();
+        ApplyToolsToEngine();
+        RefreshUndoRedoButtons();
+        FocusCanvasDelayed();
+        _ = DelayedStartupUpdateCheckAsync();
+    }
+
+    private async Task DelayedStartupUpdateCheckAsync()
+    {
+        try
+        {
+            await Task.Delay(2500);
+            if (!IsLoaded) return;
+            await CheckForUpdatesAsync(silent: true);
+        }
+        catch
+        {
+            // Startup update check is best-effort and never interrupts writing
+        }
+    }
+
+    private async void OnCheckUpdatesClick(object sender, RoutedEventArgs e)
+    {
+        SidebarPopup.IsOpen = false;
+        await CheckForUpdatesAsync(silent: false);
+    }
+
+    private async Task CheckForUpdatesAsync(bool silent)
+    {
+        if (_isDownloadingUpdate) return;
+        _updateCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _updateCts = cts;
+
+        var result = await _autoUpdater.CheckForUpdatesAsync(cts.Token);
+        if (cts.IsCancellationRequested || !IsLoaded) return;
+
+        if (!result.Succeeded)
+        {
+            if (!silent)
+            {
+                MessageBox.Show(
+                    this,
+                    $"Không thể kiểm tra cập nhật lúc này (cần kết nối Internet).\n\n{result.ErrorMessage}",
+                    "Kiểm tra cập nhật — StitchInk v2",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+            }
+            return;
+        }
+
+        if (result.UpdateAvailable && result.LatestRelease is { } release)
+        {
+            _pendingUpdate = release;
+            UpdateVersionBadge.Text = release.TagName;
+            UpdateNotesText.Text = string.IsNullOrWhiteSpace(release.ReleaseNotes)
+                ? $"Phiên bản mới {release.TagName} đã sẵn sàng tải về (hiện tại: v{AutoUpdateService.GetCurrentVersionString()})."
+                : release.ReleaseNotes;
+            UpdateProgressPanel.Visibility = Visibility.Collapsed;
+            UpdateProgressFill.Width = 0;
+            UpdateProgressPct.Text = "0%";
+            BtnUpdateNow.IsEnabled = true;
+            BtnUpdateNow.Content = "Cập nhật ngay";
+            BtnUpdateLater.Content = "Để sau";
+            UpdatePopup.IsOpen = true;
+            return;
+        }
+
+        if (!silent)
+        {
+            MessageBox.Show(
+                this,
+                $"Bạn đang sử dụng phiên bản mới nhất của StitchInk v2 (v{AutoUpdateService.GetCurrentVersionString()}).",
+                "Kiểm tra cập nhật — StitchInk v2",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            FocusCanvasDelayed();
+        }
+    }
+
+    private void OnDismissUpdateClick(object sender, RoutedEventArgs e)
+    {
+        if (_isDownloadingUpdate)
+        {
+            _updateCts?.Cancel();
+            _isDownloadingUpdate = false;
+        }
+        UpdatePopup.IsOpen = false;
+        FocusCanvasDelayed();
+    }
+
+    private async void OnInstallUpdateNowClick(object sender, RoutedEventArgs e)
+    {
+        if (_pendingUpdate is null || _isDownloadingUpdate) return;
+        _isDownloadingUpdate = true;
+        BtnUpdateNow.IsEnabled = false;
+        BtnUpdateNow.Content = "Đang tải...";
+        BtnUpdateLater.Content = "Hủy";
+        UpdateProgressPanel.Visibility = Visibility.Visible;
+        UpdateProgressStatus.Text = $"Đang tải {_pendingUpdate.AssetName}...";
+
+        _updateCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _updateCts = cts;
+
+        try
+        {
+            var progress = new Progress<double>(pct =>
+            {
+                UpdateProgressPct.Text = $"{pct:0}%";
+                UpdateProgressFill.Width = Math.Clamp(pct / 100.0 * 330.0, 0.0, 330.0);
+            });
+
+            string payloadDir = await _autoUpdater.DownloadAndStageUpdateAsync(_pendingUpdate, progress, cts.Token);
+            if (cts.IsCancellationRequested) return;
+
+            UpdateProgressStatus.Text = "Đang lưu ghi chú & cài đặt bản mới...";
+            FlushAllPagesFromEngine();
+            _hasUnsavedChanges = true;
+            await SaveCurrentNoteAsync();
+
+            AutoUpdateService.LaunchUpdaterAndRestart(payloadDir);
+            Application.Current.Shutdown();
+        }
+        catch (OperationCanceledException)
+        {
+            UpdateProgressPanel.Visibility = Visibility.Collapsed;
+            BtnUpdateNow.IsEnabled = true;
+            BtnUpdateNow.Content = "Cập nhật ngay";
+            BtnUpdateLater.Content = "Để sau";
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                this,
+                $"Tải hoặc xác minh bản cập nhật thất bại:\n{ex.Message}",
+                "Lỗi cập nhật — StitchInk v2",
+                MessageBoxButton.OK,
+                MessageBoxImage.Error);
+            UpdateProgressPanel.Visibility = Visibility.Collapsed;
+            BtnUpdateNow.IsEnabled = true;
+            BtnUpdateNow.Content = "Thử lại";
+            BtnUpdateLater.Content = "Để sau";
+        }
+        finally
+        {
+            _isDownloadingUpdate = false;
+        }
+    }
+
+    private void OnWindowActivated(object? sender, EventArgs e)
+    {
+        if (BrowseScreen.Visibility == Visibility.Visible) return;
+        if (!NoteTitleBox.IsKeyboardFocusWithin && !TextInputPopup.IsOpen)
+        {
+            FocusCanvasDelayed();
+        }
+    }
+
+    private void OnPopupClosed(object? sender, EventArgs e)
+    {
+        FocusCanvasDelayed();
+    }
+
+    private void FocusCanvasDelayed()
+    {
+        if (!IsLoaded || BrowseScreen.Visibility == Visibility.Visible) return;
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+        {
+            if (BrowseScreen.Visibility != Visibility.Visible
+                && !NoteTitleBox.IsKeyboardFocusWithin
+                && !TextInputPopup.IsOpen)
+            {
+                InkHost.FocusCanvas();
+            }
+        });
+    }
+
+    // =========================================================================
+    //  TOP BAR: 9 ANIMATED PEN PRESET DOTS (SCRBLE INK STYLE)
+    // =========================================================================
+
+    private void BuildPenPresetStrip()
+    {
+        PenPresetsPanel.Children.Clear();
+        _penPresetButtons.Clear();
+
+        for (int i = 0; i < _penPresets.Count; i++)
+        {
+            int idx = i;
+            var btn = new Button
+            {
+                Width = 38,
+                Height = 38,
+                Margin = new Thickness(2, 0, 2, 0),
+                Cursor = Cursors.Hand,
+                Focusable = false,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Tag = idx,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = new ScaleTransform(1.0, 1.0)
+            };
+
+            btn.Template = CreateCleanButtonTemplate();
+            btn.MouseEnter += (_, _) => AnimateScale(btn, 1.14, 110);
+            btn.MouseLeave += (_, _) => AnimateScale(btn, 1.0, 130);
+            btn.Click += (_, _) => OnPenPresetClicked(idx);
+
+            _penPresetButtons.Add(btn);
+            PenPresetsPanel.Children.Add(btn);
+        }
+
+        RefreshPenPresetVisuals();
+    }
+
+    private static ControlTemplate CreateCleanButtonTemplate()
+    {
+        var template = new ControlTemplate(typeof(Button));
+        var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+        presenter.SetValue(HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        presenter.SetValue(VerticalAlignmentProperty, VerticalAlignment.Center);
+        template.VisualTree = presenter;
+        return template;
+    }
+
+    private static void AnimateScale(UIElement target, double toScale, int durationMs)
+    {
+        if (target.RenderTransform is not ScaleTransform st) return;
+        var anim = new DoubleAnimation(toScale, TimeSpan.FromMilliseconds(durationMs))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+        };
+        st.BeginAnimation(ScaleTransform.ScaleXProperty, anim);
+        st.BeginAnimation(ScaleTransform.ScaleYProperty, anim);
+    }
+
+    private void RefreshPenPresetVisuals()
+    {
+        for (int i = 0; i < _penPresetButtons.Count; i++)
+        {
+            var btn = _penPresetButtons[i];
+            var preset = _penPresets[i];
+            // Always show the selected pen preset & color so the user knows which pen/color is active
+            // even while using Eraser, Shape, Select, or Laserpoint.
+            bool isActive = i == _activePresetIndex;
+            var color = ParseColorOrDefault(preset.ColorHex, Colors.Black);
+            bool isVeryLight = (0.2126 * color.R + 0.7152 * color.G + 0.0722 * color.B) > 225;
+
+            btn.ToolTip = $"{preset.Name} ({preset.WidthMm:0.0}mm) — Phím I • Nhấn lại khi đang chọn để tùy chỉnh";
+
+            if (isActive)
+            {
+                var container = new Grid { Width = 37, Height = 37 };
+                var circle = new Ellipse
+                {
+                    Width = 36,
+                    Height = 36,
+                    Fill = new SolidColorBrush(color),
+                    Stroke = isVeryLight ? new SolidColorBrush(Color.FromRgb(148, 163, 184)) : null,
+                    StrokeThickness = isVeryLight ? 1.5 : 0,
+                    Effect = new DropShadowEffect
+                    {
+                        Color = color,
+                        BlurRadius = 8,
+                        ShadowDepth = 1,
+                        Opacity = 0.35
+                    }
+                };
+                var iconBrush = isVeryLight
+                    ? new SolidColorBrush(Color.FromRgb(15, 23, 42))
+                    : Brushes.White;
+
+                var nibIcon = new System.Windows.Shapes.Path
+                {
+                    Width = 18,
+                    Height = 18,
+                    Stretch = Stretch.Uniform,
+                    Stroke = iconBrush,
+                    StrokeThickness = 1.9,
+                    StrokeLineJoin = PenLineJoin.Round,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round,
+                    Data = Geometry.Parse(GetNibIconData(preset.Kind))
+                };
+
+                container.Children.Add(circle);
+                container.Children.Add(nibIcon);
+                btn.Content = container;
+
+                if (_lastAnimatedPresetIndex != _activePresetIndex)
+                {
+                    UiMotion.AnimatePopConfirm(container, 0.78, 195);
+                }
+            }
+            else
+            {
+                bool isHl = preset.Kind is PenKind.HighlighterRound or PenKind.HighlighterChisel;
+                double dotSize = isHl
+                    ? Math.Clamp(18.0 + preset.WidthMm * 0.55, 18.0, 25.0)
+                    : Math.Clamp(8.5 + preset.WidthMm * 4.0, 9.0, 17.5);
+
+                var dot = new Ellipse
+                {
+                    Width = dotSize,
+                    Height = dotSize,
+                    Fill = new SolidColorBrush(color),
+                    Stroke = isVeryLight ? new SolidColorBrush(Color.FromRgb(148, 163, 184)) : null,
+                    StrokeThickness = isVeryLight ? 1.2 : 0
+                };
+                btn.Content = dot;
+            }
+        }
+        _lastAnimatedPresetIndex = _activePresetIndex;
+    }
+
+    private static string GetNibIconData(PenKind kind) => kind switch
+    {
+        PenKind.Ballpoint => "M4,2 L4,7 L16,7 L16,2 M5,7 L8.2,14 L11.8,14 L15,7 M8.6,14 L8.6,16.6 A1.4,1.4 0 0 0 11.4,16.6 L11.4,14",
+        PenKind.Pencil => "M4,2 L4,7 L10,18 L16,7 L16,2 M4,6.2 Q6,4.5 8,6.2 T12,6.2 T16,6.2 M7.5,13.2 L12.5,13.2",
+        PenKind.Fountain or PenKind.Calligraphy => "M6,2 L6,5.5 L14,5.5 L14,2 M6.5,5.5 L5.2,10.5 L10,18 L14.8,10.5 L13.5,5.5 M10,18 L10,11.5 M10,9.2 A1,1 0 1 1 9.99,9.2 Z",
+        PenKind.HighlighterRound => "M4,2 L4,7 L16,7 L16,2 M5,7 L7.2,13.5 L12.8,13.5 L15,7 M7.2,13.5 L7.2,15.0 A2.8,2.8 0 0 0 12.8,15.0 L12.8,13.5",
+        PenKind.HighlighterChisel => "M4,2 L4,6.5 L16,6.5 L16,2 M4.5,6.5 Q6,8 6,10.5 L14,10.5 Q14,8 15.5,6.5 M7.5,10.5 L7.5,17.5 L12.5,14.8 L12.5,10.5",
+        _ => "M6,2 L6,5.5 L14,5.5 L14,2 M6.5,5.5 L5.2,10.5 L10,18 L14.8,10.5 L13.5,5.5 M10,18 L10,11.5"
+    };
+
+    private void OnPenPresetClicked(int index)
+    {
+        bool alreadySelected = _activePresetIndex == index;
+        _activePresetIndex = index;
+
+        if (_activeTool is V2ToolMode.Shape or V2ToolMode.Laserpoint)
+        {
+            // Keep Shape/Laserpoint active and update its color/width/opacity from the selected preset
+            SyncUiFromState();
+            ApplyToolsToEngine();
+        }
+        else
+        {
+            SetActiveToolMode(V2ToolMode.Pen);
+        }
+
+        if (alreadySelected)
+        {
+            bool willOpen = !PenPopup.IsOpen;
+            if (willOpen)
+            {
+                _penSliderOpacityMode = false;
+                CustomColorBar.Visibility = Visibility.Collapsed;
+                SyncUiFromState();
+            }
+            PenPopup.PlacementTarget = _penPresetButtons[index];
+            PenPopup.IsOpen = willOpen;
+        }
+        else
+        {
+            PenPopup.IsOpen = false;
+            FocusCanvasDelayed();
+        }
+    }
+
+    // =========================================================================
+    //  5x7 TEXT & SHAPES GRID POPUP (35 EXACT ITEMS)
+    // =========================================================================
+
+    private void BuildShapesGrid()
+    {
+        ShapesGridPanel.Children.Clear();
+        _shapeGridButtons.Clear();
+
+        ShapeGridDescriptor[] items =
+        [
+            // Row 1: Text + 6 Lines / Connectors
+            new(true, ShapeKind.Line, false, "Chèn chữ (Text)"),
+            new(false, ShapeKind.Line, false, "Đường thẳng"),
+            new(false, ShapeKind.LineDashed, false, "Đường nét đứt"),
+            new(false, ShapeKind.LineDashDot, false, "Đường chấm gạch"),
+            new(false, ShapeKind.Arrow, false, "Mũi tên một chiều"),
+            new(false, ShapeKind.ArrowDouble, false, "Mũi tên hai chiều"),
+            new(false, ShapeKind.LineCircleEnd, false, "Đường đầu tròn"),
+
+            // Row 2: Outlined Basic Shapes
+            new(false, ShapeKind.Circle, false, "Hình tròn (viền)"),
+            new(false, ShapeKind.Ellipse, false, "Hình elip (viền)"),
+            new(false, ShapeKind.Capsule, false, "Hình viên thuốc (viền)"),
+            new(false, ShapeKind.Rectangle, false, "Hình vuông / chữ nhật (viền)"),
+            new(false, ShapeKind.TriangleRightPointing, false, "Tam giác ngang (viền)"),
+            new(false, ShapeKind.Triangle, false, "Tam giác đều (viền)"),
+            new(false, ShapeKind.TriangleRight, false, "Tam giác vuông (viền)"),
+
+            // Row 3: Outlined Polygons & Star
+            new(false, ShapeKind.Diamond, false, "Hình thoi (viền)"),
+            new(false, ShapeKind.Polygon5, false, "Ngũ giác (viền)"),
+            new(false, ShapeKind.Polygon6, false, "Lục giác (viền)"),
+            new(false, ShapeKind.Polygon7, false, "Thất giác (viền)"),
+            new(false, ShapeKind.Polygon8, false, "Bát giác (viền)"),
+            new(false, ShapeKind.Polygon9, false, "Cửu giác (viền)"),
+            new(false, ShapeKind.Star, false, "Ngôi sao 5 cánh (viền)"),
+
+            // Row 4: Filled Basic Shapes
+            new(false, ShapeKind.Circle, true, "Hình tròn (đặc)"),
+            new(false, ShapeKind.Ellipse, true, "Hình elip (đặc)"),
+            new(false, ShapeKind.Capsule, true, "Hình viên thuốc (đặc)"),
+            new(false, ShapeKind.Rectangle, true, "Hình vuông / chữ nhật (đặc)"),
+            new(false, ShapeKind.TriangleRightPointing, true, "Tam giác ngang (đặc)"),
+            new(false, ShapeKind.Triangle, true, "Tam giác đều (đặc)"),
+            new(false, ShapeKind.TriangleRight, true, "Tam giác vuông (đặc)"),
+
+            // Row 5: Filled Polygons & Star
+            new(false, ShapeKind.Diamond, true, "Hình thoi (đặc)"),
+            new(false, ShapeKind.Polygon5, true, "Ngũ giác (đặc)"),
+            new(false, ShapeKind.Polygon6, true, "Lục giác (đặc)"),
+            new(false, ShapeKind.Polygon7, true, "Thất giác (đặc)"),
+            new(false, ShapeKind.Polygon8, true, "Bát giác (đặc)"),
+            new(false, ShapeKind.Polygon9, true, "Cửu giác (đặc)"),
+            new(false, ShapeKind.Star, true, "Ngôi sao 5 cánh (đặc)")
+        ];
+
+        var btnStyle = (Style)Application.Current.FindResource("ShapeGridBtn");
+        foreach (var desc in items)
+        {
+            var btn = new Button
+            {
+                Style = btnStyle,
+                Tag = desc,
+                ToolTip = desc.Label,
+                Content = CreateShapeIconVisual(desc)
+            };
+            btn.Click += OnShapeGridItemClicked;
+            _shapeGridButtons.Add(btn);
+            ShapesGridPanel.Children.Add(btn);
+        }
+    }
+
+    private static UIElement CreateShapeIconVisual(ShapeGridDescriptor desc)
+    {
+        if (desc.IsText)
+        {
+            return new TextBlock
+            {
+                Text = "T",
+                FontFamily = new FontFamily("Georgia"),
+                FontSize = 20,
+                FontWeight = FontWeights.Normal,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+        }
+
+        var fgBinding = new Binding("Foreground")
+        {
+            RelativeSource = new RelativeSource(RelativeSourceMode.FindAncestor, typeof(Button), 1)
+        };
+
+        var canvas = new Canvas { Width = 20, Height = 20 };
+
+        void AddShapeElement(Shape element, bool fill, double strokeWidth = 1.8)
+        {
+            if (fill)
+            {
+                element.SetBinding(Shape.FillProperty, fgBinding);
+            }
+            else
+            {
+                element.SetBinding(Shape.StrokeProperty, fgBinding);
+                element.StrokeThickness = strokeWidth;
+                element.StrokeLineJoin = PenLineJoin.Round;
+                element.StrokeStartLineCap = PenLineCap.Round;
+                element.StrokeEndLineCap = PenLineCap.Round;
+            }
+            canvas.Children.Add(element);
+        }
+
+        switch (desc.Kind)
+        {
+            case ShapeKind.Line:
+                AddShapeElement(new Line { X1 = 3, Y1 = 17, X2 = 17, Y2 = 3 }, fill: false, strokeWidth: 2.0);
+                break;
+
+            case ShapeKind.LineDashed:
+                AddShapeElement(new Line
+                {
+                    X1 = 3, Y1 = 17, X2 = 17, Y2 = 3,
+                    StrokeDashArray = [2.2, 2.2]
+                }, fill: false, strokeWidth: 2.0);
+                break;
+
+            case ShapeKind.LineDashDot:
+                AddShapeElement(new Line
+                {
+                    X1 = 3, Y1 = 17, X2 = 17, Y2 = 3,
+                    StrokeDashArray = [2.4, 1.8, 0.5, 1.8]
+                }, fill: false, strokeWidth: 2.0);
+                break;
+
+            case ShapeKind.Arrow:
+                AddShapeElement(new Line { X1 = 17, Y1 = 3, X2 = 5, Y2 = 15 }, fill: false, strokeWidth: 2.0);
+                AddShapeElement(new Polygon
+                {
+                    Points = [new Point(3, 17), new Point(4, 10), new Point(10, 16)]
+                }, fill: true);
+                break;
+
+            case ShapeKind.ArrowDouble:
+                AddShapeElement(new Line { X1 = 6, Y1 = 14, X2 = 14, Y2 = 6 }, fill: false, strokeWidth: 2.0);
+                AddShapeElement(new Polygon
+                {
+                    Points = [new Point(3, 17), new Point(4, 10), new Point(10, 16)]
+                }, fill: true);
+                AddShapeElement(new Polygon
+                {
+                    Points = [new Point(17, 3), new Point(16, 10), new Point(10, 4)]
+                }, fill: true);
+                break;
+
+            case ShapeKind.LineCircleEnd:
+            {
+                AddShapeElement(new Line { X1 = 10.5, Y1 = 9.5, X2 = 17, Y2 = 3 }, fill: false, strokeWidth: 2.0);
+                var endCircle = new Ellipse { Width = 10, Height = 10 };
+                Canvas.SetLeft(endCircle, 2.5);
+                Canvas.SetTop(endCircle, 7.5);
+                AddShapeElement(endCircle, fill: false, strokeWidth: 1.9);
+                break;
+            }
+
+            case ShapeKind.Circle:
+            {
+                var el = new Ellipse { Width = 16, Height = 16 };
+                Canvas.SetLeft(el, 2);
+                Canvas.SetTop(el, 2);
+                AddShapeElement(el, desc.Filled);
+                break;
+            }
+
+            case ShapeKind.Ellipse:
+            {
+                var el = new Ellipse { Width = 18, Height = 12 };
+                Canvas.SetLeft(el, 1);
+                Canvas.SetTop(el, 4);
+                AddShapeElement(el, desc.Filled);
+                break;
+            }
+
+            case ShapeKind.Capsule:
+            {
+                var rect = new Rectangle { Width = 18, Height = 10, RadiusX = 5, RadiusY = 5 };
+                Canvas.SetLeft(rect, 1);
+                Canvas.SetTop(rect, 5);
+                AddShapeElement(rect, desc.Filled);
+                break;
+            }
+
+            case ShapeKind.Rectangle:
+            {
+                var rect = new Rectangle { Width = 16, Height = 16 };
+                Canvas.SetLeft(rect, 2);
+                Canvas.SetTop(rect, 2);
+                AddShapeElement(rect, desc.Filled);
+                break;
+            }
+
+            case ShapeKind.TriangleRightPointing:
+                AddShapeElement(new Polygon
+                {
+                    Points = [new Point(3, 2.5), new Point(17.5, 10), new Point(3, 17.5)]
+                }, desc.Filled);
+                break;
+
+            case ShapeKind.Triangle:
+                AddShapeElement(new Polygon
+                {
+                    Points = [new Point(10, 2.5), new Point(18, 17), new Point(2, 17)]
+                }, desc.Filled);
+                break;
+
+            case ShapeKind.TriangleRight:
+                AddShapeElement(new Polygon
+                {
+                    Points = [new Point(3, 2.5), new Point(17.5, 17.5), new Point(3, 17.5)]
+                }, desc.Filled);
+                break;
+
+            case ShapeKind.Diamond:
+                AddShapeElement(new Polygon
+                {
+                    Points = [new Point(10, 2), new Point(18, 10), new Point(10, 18), new Point(2, 10)]
+                }, desc.Filled);
+                break;
+
+            case ShapeKind.Polygon5:
+                AddShapeElement(BuildRegularPolygon(5, 8.2), desc.Filled);
+                break;
+            case ShapeKind.Polygon6:
+                AddShapeElement(BuildRegularPolygon(6, 8.2), desc.Filled);
+                break;
+            case ShapeKind.Polygon7:
+                AddShapeElement(BuildRegularPolygon(7, 8.2), desc.Filled);
+                break;
+            case ShapeKind.Polygon8:
+                AddShapeElement(BuildRegularPolygon(8, 8.2), desc.Filled);
+                break;
+            case ShapeKind.Polygon9:
+                AddShapeElement(BuildRegularPolygon(9, 8.2), desc.Filled);
+                break;
+            case ShapeKind.Star:
+                AddShapeElement(BuildStarPolygon(8.5, 3.6), desc.Filled);
+                break;
+        }
+
+        return canvas;
+    }
+
+    private static Polygon BuildRegularPolygon(int sides, double radius)
+    {
+        var pts = new PointCollection(sides);
+        for (int i = 0; i < sides; i++)
+        {
+            double angle = -Math.PI * 0.5 + i * (2.0 * Math.PI / sides);
+            pts.Add(new Point(10.0 + Math.Cos(angle) * radius, 10.0 + Math.Sin(angle) * radius));
+        }
+        return new Polygon { Points = pts };
+    }
+
+    private static Polygon BuildStarPolygon(double outerR, double innerR)
+    {
+        var pts = new PointCollection(10);
+        for (int i = 0; i < 10; i++)
+        {
+            double angle = -Math.PI * 0.5 + i * (Math.PI / 5.0);
+            double r = (i % 2 == 0) ? outerR : innerR;
+            pts.Add(new Point(10.0 + Math.Cos(angle) * r, 10.0 + Math.Sin(angle) * r));
+        }
+        return new Polygon { Points = pts };
+    }
+
+    private void OnShapeGridItemClicked(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button b || b.Tag is not ShapeGridDescriptor desc) return;
+
+        if (desc.IsText)
+        {
+            SetActiveToolMode(V2ToolMode.Text);
+        }
+        else
+        {
+            _activeShapeKind = desc.Kind;
+            _activeShapeFilled = desc.Filled;
+            // Shape uses current pen width, opacity & color, and temporarily turns Ink OFF
+            SetActiveToolMode(V2ToolMode.Shape);
+        }
+
+        ShapesPopup.IsOpen = false;
+        FocusCanvasDelayed();
+    }
+
+    // =========================================================================
+    //  DOCUMENT LIFECYCLE, MULTI-PAGE ENGINE SYNC & LAZY PDF BACKGROUND LOADER
+    // =========================================================================
+
+    private void BuildColorSwatches()
+    {
+        ColorSwatchesPanel.Children.Clear();
+        var swatchStyle = (Style)Application.Current.FindResource("LargePenColorSwatchBtn");
+        foreach (var hex in SwatchHexes)
+        {
+            var c = ParseColorOrDefault(hex, Colors.Black);
+            var btn = new Button
+            {
+                Style = swatchStyle,
+                Tag = hex,
+                ToolTip = hex,
+                Background = new SolidColorBrush(c)
+            };
+            btn.Click += OnSwatchClick;
+            ColorSwatchesPanel.Children.Add(btn);
+        }
+
+        var rainbowBrush = new LinearGradientBrush
+        {
+            StartPoint = new Point(0, 0.5),
+            EndPoint = new Point(1, 0.5),
+            GradientStops =
+            [
+                new GradientStop(Color.FromRgb(255, 196, 0), 0.00),
+                new GradientStop(Color.FromRgb(238, 0, 0), 0.30),
+                new GradientStop(Color.FromRgb(30, 80, 235), 0.65),
+                new GradientStop(Color.FromRgb(22, 163, 74), 1.00)
+            ]
+        };
+        _rainbowCustomColorBtn = new Button
+        {
+            Style = swatchStyle,
+            Tag = "__CUSTOM__",
+            ToolTip = "Chọn màu tùy chỉnh...",
+            Background = rainbowBrush
+        };
+        _rainbowCustomColorBtn.Click += OnToggleCustomColorBar;
+        ColorSwatchesPanel.Children.Add(_rainbowCustomColorBtn);
+    }
+
+    private void BuildPaperPresetTiles()
+    {
+        PaperTilesPanel.Children.Clear();
+        _paperTiles.Clear();
+
+        PaperPresetDescriptor[] presets =
+        [
+            new("blank", "blank", PaperPattern.Blank, 7.0f, false),
+            new("ruled", "ruled", PaperPattern.Ruled, 7.0f, true),
+            new("math", "math", PaperPattern.MathGrid, 7.0f, true),
+            new("ruled10", "ruled 10", PaperPattern.Ruled, 4.2f, false),
+            new("ruled15", "ruled 15", PaperPattern.Ruled, 5.5f, false),
+            new("ruled20", "ruled 20", PaperPattern.Ruled, 7.0f, false),
+            new("ruled30", "ruled 30", PaperPattern.Ruled, 10.0f, false),
+            new("ruled40", "ruled 40", PaperPattern.Ruled, 13.5f, false),
+            new("math10", "math 10", PaperPattern.MathGrid, 4.2f, false),
+            new("math15", "math 15", PaperPattern.MathGrid, 5.5f, false),
+            new("math20", "math 20", PaperPattern.MathGrid, 7.0f, false),
+            new("math30", "math 30", PaperPattern.MathGrid, 10.0f, false),
+            new("math40", "math 40", PaperPattern.MathGrid, 13.5f, false),
+            new("dotted10", "dotted 10", PaperPattern.DotMatrix, 4.2f, false),
+            new("dotted20", "dotted 20", PaperPattern.DotMatrix, 7.0f, false),
+            new("dotted30", "dotted 30", PaperPattern.DotMatrix, 10.0f, false),
+            new("dotted40", "dotted 40", PaperPattern.DotMatrix, 13.5f, false)
+        ];
+
+        foreach (var preset in presets)
+        {
+            var previewCanvas = CreatePaperTilePreview(preset);
+            var tileBorder = new Border
+            {
+                Width = 68,
+                Height = 68,
+                CornerRadius = new CornerRadius(5),
+                Background = Brushes.White,
+                BorderBrush = new SolidColorBrush(Color.FromRgb(209, 213, 219)),
+                BorderThickness = new Thickness(1),
+                ClipToBounds = true,
+                Child = previewCanvas,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = new ScaleTransform(1.0, 1.0)
+            };
+
+            var label = new TextBlock
+            {
+                Text = preset.Label,
+                FontSize = 11.5,
+                Foreground = new SolidColorBrush(Color.FromRgb(51, 65, 85)),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 6, 0, 0)
+            };
+
+            var stack = new StackPanel
+            {
+                Width = 72,
+                Margin = new Thickness(0, 2, 10, 0),
+                Cursor = Cursors.Hand
+            };
+            stack.Children.Add(tileBorder);
+            stack.Children.Add(label);
+            stack.MouseEnter += (_, _) => AnimateScale(tileBorder, 1.05, 120);
+            stack.MouseLeave += (_, _) => AnimateScale(tileBorder, 1.0, 140);
+            stack.MouseLeftButtonUp += (_, _) => OnSelectPaperPresetTile(preset);
+
+            _paperTiles.Add((tileBorder, preset));
+            PaperTilesPanel.Children.Add(stack);
+        }
+    }
+
+    private static Canvas CreatePaperTilePreview(PaperPresetDescriptor preset)
+    {
+        const double size = 68.0;
+        var canvas = new Canvas { Width = size, Height = size, Background = Brushes.White };
+        if (preset.Pattern == PaperPattern.Blank) return canvas;
+
+        var stroke = preset.BlueAccent
+            ? new SolidColorBrush(Color.FromRgb(147, 197, 253))
+            : new SolidColorBrush(Color.FromRgb(156, 163, 175));
+
+        double step = Math.Clamp(preset.SpacingMm * 1.9, 6.5, 26.0);
+
+        if (preset.Pattern == PaperPattern.Ruled)
+        {
+            for (double y = step; y < size; y += step)
+            {
+                canvas.Children.Add(new Line
+                {
+                    X1 = 0, Y1 = y, X2 = size, Y2 = y,
+                    Stroke = stroke,
+                    StrokeThickness = 1.0
+                });
+            }
+        }
+        else if (preset.Pattern == PaperPattern.MathGrid)
+        {
+            for (double y = step; y < size; y += step)
+            {
+                canvas.Children.Add(new Line
+                {
+                    X1 = 0, Y1 = y, X2 = size, Y2 = y,
+                    Stroke = stroke,
+                    StrokeThickness = 0.9
+                });
+            }
+            for (double x = step; x < size; x += step)
+            {
+                canvas.Children.Add(new Line
+                {
+                    X1 = x, Y1 = 0, X2 = x, Y2 = size,
+                    Stroke = stroke,
+                    StrokeThickness = 0.9
+                });
+            }
+        }
+        else if (preset.Pattern == PaperPattern.DotMatrix)
+        {
+            for (double y = step; y < size; y += step)
+            {
+                for (double x = step; x < size; x += step)
+                {
+                    var dot = new Ellipse { Width = 2.0, Height = 2.0, Fill = stroke };
+                    Canvas.SetLeft(dot, x - 1.0);
+                    Canvas.SetTop(dot, y - 1.0);
+                    canvas.Children.Add(dot);
+                }
+            }
+        }
+
+        return canvas;
+    }
+
+    private void BuildPaperBgColorSwatches()
+    {
+        PaperBgColorsPanel.Children.Clear();
+        (string Hex, string Name, bool Dark)[] bgSwatches =
+        [
+            ("#FDFCFA", "Kem giấy", false),
+            ("#FFFFFF", "Trắng tinh", false),
+            ("#FEF9C3", "Vàng nhạt", false),
+            ("#ECFDF5", "Xanh bạc hà", false),
+            ("#EFF6FF", "Xanh dương nhạt", false),
+            ("#16181D", "Giấy tối", true)
+        ];
+
+        var swatchStyle = (Style)Application.Current.FindResource("ColorSwatchBtn");
+        foreach (var (hex, name, isDark) in bgSwatches)
+        {
+            var c = ParseColorOrDefault(hex, Colors.White);
+            var btn = new Button
+            {
+                Style = swatchStyle,
+                Tag = (hex, isDark),
+                ToolTip = name,
+                Margin = new Thickness(4, 0, 4, 0),
+                Background = new SolidColorBrush(c)
+            };
+            btn.Click += OnSelectPaperBackgroundColor;
+            PaperBgColorsPanel.Children.Add(btn);
+        }
+    }
+
+    private async Task CreateNewNoteAsync(string title, string folderPath = "Default/Chung")
+    {
+        await SaveCurrentNoteAsync();
+
+        var manifest = new DocumentManifest
+        {
+            Id = Guid.NewGuid(),
+            Title = title,
+            FolderPath = folderPath
+        };
+        var page = new PageModel { Paper = new PaperConfig(Pattern: PaperPattern.MathGrid) };
+        page.Layers.Add(new LayerNode { Name = "Ink Layer", Order = 0 });
+        manifest.PageOrder.Add(page.Id);
+
+        string bundleDir = IOPath.Combine(_workspaceRoot, $"{manifest.Id:N}.inknote");
+        _store = new DocumentBundleStore(bundleDir);
+        _store.EnsureStructure();
+        _manifest = manifest;
+        _pages.Clear();
+        _pages.Add(page);
+        _currentPageIndex = 0;
+        _hasUnsavedChanges = false;
+
+        await _store.SaveManifestAsync(manifest);
+        await _store.SavePageAsync(page);
+        _catalogDb.UpsertNote(manifest, 4096);
+
+        LoadAllPagesIntoEngine();
+        UpdateHeaderUi();
+    }
+
+    private async Task OpenNoteByIdAsync(Guid noteId)
+    {
+        await SaveCurrentNoteAsync();
+
+        string bundleDir = IOPath.Combine(_workspaceRoot, $"{noteId:N}.inknote");
+        var store = new DocumentBundleStore(bundleDir);
+        var manifest = await store.LoadManifestAsync();
+        if (manifest is null)
+        {
+            await CreateNewNoteAsync("Ghi chú mới");
+            return;
+        }
+
+        _pages.Clear();
+        foreach (var pageId in manifest.PageOrder)
+        {
+            var loaded = await store.LoadPageAsync(pageId);
+            if (loaded is not null) _pages.Add(loaded);
+        }
+
+        if (_pages.Count == 0)
+        {
+            var fallback = new PageModel { Paper = new PaperConfig() };
+            fallback.Layers.Add(new LayerNode { Name = "Ink Layer", Order = 0 });
+            manifest.PageOrder.Add(fallback.Id);
+            _pages.Add(fallback);
+        }
+
+        _store = store;
+        _manifest = manifest;
+        _currentPageIndex = 0;
+        _hasUnsavedChanges = false;
+
+        LoadAllPagesIntoEngine();
+        UpdateHeaderUi();
+        await EnsureVisiblePdfBackgroundsAsync(0);
+    }
+
+    private void LoadAllPagesIntoEngine()
+    {
+        _uploadedPdfPages.Clear();
+        _pageThumbPdfBg.Clear();
+        if (_pages.Count == 0 || !InkHost.IsEngineReady) return;
+
+        var papers = _pages.Select(p => p.Paper).ToList();
+        InkHost.SetPages(papers);
+
+        for (int i = 0; i < _pages.Count; i++)
+        {
+            string json = InkEngineDtos.PageToRustPayloadJson(_pages[i]);
+            InkHost.LoadPageJson(i, json);
+        }
+
+        InkHost.ResetCamera();
+        RefreshUndoRedoButtons();
+        RebuildPagesSidebar();
+    }
+
+    private void RebuildPagesSidebar()
+    {
+        PagesSidebarPanel.Children.Clear();
+        _pageThumbRows.Clear();
+
+        for (int i = 0; i < _pages.Count; i++)
+        {
+            AddPageSidebarRow(i);
+            UpdateSinglePageThumbnailVisual(i);
+        }
+        RefreshPagesSidebarHighlight();
+    }
+
+    private void AddPageSidebarRow(int pageIdx)
+    {
+        var rowGrid = new Grid();
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(32) });
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var numText = new TextBlock
+        {
+            Text = (pageIdx + 1).ToString(),
+            FontSize = 15,
+            FontWeight = FontWeights.Medium,
+            Foreground = new SolidColorBrush(Color.FromRgb(31, 41, 55)),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(2, 0, 0, 0)
+        };
+        Grid.SetColumn(numText, 0);
+        rowGrid.Children.Add(numText);
+
+        var img = new Image { Stretch = Stretch.UniformToFill };
+        RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+
+        var thumbFrame = new Border
+        {
+            Width = 142,
+            Height = 186,
+            CornerRadius = new CornerRadius(4),
+            Background = Brushes.White,
+            BorderBrush = new SolidColorBrush(Color.FromRgb(203, 213, 225)),
+            BorderThickness = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            ClipToBounds = true,
+            Child = img,
+            Effect = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                BlurRadius = 8,
+                ShadowDepth = 1.5,
+                Opacity = 0.09
+            }
+        };
+        Grid.SetColumn(thumbFrame, 1);
+        rowGrid.Children.Add(thumbFrame);
+
+        var rowBorder = new Border
+        {
+            Padding = new Thickness(8, 10, 8, 10),
+            Margin = new Thickness(6, 3, 6, 3),
+            CornerRadius = new CornerRadius(8),
+            Background = new SolidColorBrush(Colors.Transparent),
+            Cursor = Cursors.Hand,
+            Tag = pageIdx,
+            Child = rowGrid
+        };
+        rowBorder.MouseEnter += (_, _) =>
+        {
+            if (rowBorder.Tag is int idx && idx != _currentPageIndex)
+            {
+                UiMotion.AnimateBorderBackground(rowBorder, Color.FromRgb(224, 231, 239), 110);
+            }
+        };
+        rowBorder.MouseLeave += (_, _) =>
+        {
+            if (rowBorder.Tag is int idx && idx != _currentPageIndex)
+            {
+                UiMotion.AnimateBorderBackground(rowBorder, Colors.Transparent, 140);
+            }
+        };
+        rowBorder.MouseLeftButtonUp += (_, _) =>
+        {
+            if (rowBorder.Tag is int idx && idx >= 0 && idx < _pages.Count)
+            {
+                _currentPageIndex = idx;
+                UpdateHeaderUi();
+                RefreshPagesSidebarHighlight();
+                InkHost.ScrollToPage(idx);
+                _ = EnsureVisiblePdfBackgroundsAsync(idx);
+                FocusCanvasDelayed();
+            }
+        };
+
+        _pageThumbRows.Add((rowBorder, numText, img));
+        PagesSidebarPanel.Children.Add(rowBorder);
+    }
+
+    private void RefreshPagesSidebarHighlight()
+    {
+        for (int i = 0; i < _pageThumbRows.Count; i++)
+        {
+            var (rowBorder, numText, _) = _pageThumbRows[i];
+            bool active = i == _currentPageIndex;
+            UiMotion.AnimateBorderBackground(
+                rowBorder,
+                active ? Color.FromRgb(11, 92, 173) : Colors.Transparent,
+                145);
+            numText.Foreground = active
+                ? Brushes.White
+                : new SolidColorBrush(Color.FromRgb(31, 41, 55));
+            numText.FontWeight = active ? FontWeights.SemiBold : FontWeights.Medium;
+            if (active) rowBorder.BringIntoView();
+        }
+    }
+
+    private void UpdateSinglePageThumbnailVisual(int pageIdx)
+    {
+        if (pageIdx < 0 || pageIdx >= _pages.Count || pageIdx >= _pageThumbRows.Count) return;
+        var (lw, lh) = _pages[pageIdx].Paper.GetLogicalSize();
+        bool isLandscape = lw > lh;
+        double ratio = lw > 1f ? lh / lw : 1.0;
+
+        if (_pageThumbRows[pageIdx].ThumbImage.Parent is Border thumbFrame)
+        {
+            thumbFrame.Width = 142;
+            thumbFrame.Height = isLandscape
+                ? Math.Clamp(Math.Round(142.0 * ratio), 86, 138)
+                : 186;
+        }
+
+        int bmpW = isLandscape ? 262 : 200;
+        int bmpH = isLandscape
+            ? Math.Clamp((int)Math.Round(bmpW * ratio), 140, 240)
+            : 262;
+
+        _pageThumbPdfBg.TryGetValue(pageIdx, out var pdfBg);
+        _pageThumbRows[pageIdx].ThumbImage.Source = PageThumbnailRenderer.Render(_pages[pageIdx], pdfBg, bmpW, bmpH);
+    }
+
+    private void ScheduleThumbnailRefresh(int pageIdx)
+    {
+        _pendingThumbPageIdx = pageIdx;
+        _thumbRefreshTimer.Stop();
+        _thumbRefreshTimer.Start();
+    }
+
+    private async Task EnsureVisiblePdfBackgroundsAsync(int centerPageIndex)
+    {
+        if (_store is null || !InkHost.IsEngineReady || _pages.Count == 0) return;
+
+        _pdfLoadCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _pdfLoadCts = cts;
+
+        int start = Math.Max(0, centerPageIndex - 1);
+        int end = Math.Min(_pages.Count - 1, centerPageIndex + 2);
+
+        for (int idx = start; idx <= end; idx++)
+        {
+            if (cts.IsCancellationRequested || idx >= _pages.Count) return;
+            if (_uploadedPdfPages.Contains(idx)) continue;
+
+            var page = _pages[idx];
+            var pdfEntity = page.Entities.OfType<PdfPageEntity>().FirstOrDefault();
+            if (pdfEntity is null || string.IsNullOrWhiteSpace(pdfEntity.PdfAssetSha256))
+                continue;
+
+            string pdfPath = _store.GetAssetPath(pdfEntity.PdfAssetSha256, ".pdf");
+            if (!File.Exists(pdfPath)) continue;
+
+            try
+            {
+                var (logicalW, logicalH) = page.Paper.GetLogicalSize();
+                var rendered = await _pdfService.RenderPageBgraAsync(
+                    pdfPath, pdfEntity.PdfPageIndex, logicalW, logicalH, cts.Token);
+
+                if (rendered is not null && !cts.IsCancellationRequested && idx < _pages.Count && InkHost.IsEngineReady)
+                {
+                    InkHost.SetPageBackgroundBgra(idx, rendered.BgraPixels, rendered.Width, rendered.Height);
+                    _uploadedPdfPages.Add(idx);
+
+                    var bgBmp = BitmapSource.Create(
+                        rendered.Width,
+                        rendered.Height,
+                        96,
+                        96,
+                        PixelFormats.Pbgra32,
+                        null,
+                        rendered.BgraPixels,
+                        rendered.Width * 4);
+                    bgBmp.Freeze();
+                    _pageThumbPdfBg[idx] = bgBmp;
+                    UpdateSinglePageThumbnailVisual(idx);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch
+            {
+                // Ignore transient render failure for single page
+            }
+        }
+    }
+
+    private void FlushAllPagesFromEngine()
+    {
+        if (_pages.Count == 0 || !InkHost.IsEngineReady) return;
+        for (int i = 0; i < _pages.Count; i++)
+        {
+            string json = InkHost.ExportPageJson(i);
+            InkEngineDtos.ApplyRustPayloadJsonToPage(_pages[i], json);
+        }
+    }
+
+    private async Task SaveCurrentNoteAsync()
+    {
+        if (_isSaving || !_hasUnsavedChanges || _store is null || _manifest is null) return;
+        _isSaving = true;
+        try
+        {
+            FlushAllPagesFromEngine();
+            await _store.SaveManifestAsync(_manifest);
+            foreach (var pg in _pages)
+                await _store.SavePageAsync(pg);
+
+            long sizeBytes = Directory.Exists(_store.BundleRoot)
+                ? Directory.GetFiles(_store.BundleRoot, "*", SearchOption.AllDirectories)
+                    .Sum(f => new FileInfo(f).Length)
+                : 4096;
+            _catalogDb.UpsertNote(_manifest, sizeBytes);
+            _hasUnsavedChanges = false;
+        }
+        finally
+        {
+            _isSaving = false;
+        }
+    }
+
+    private void MarkDirty()
+    {
+        _hasUnsavedChanges = true;
+        _autoSaveTimer.Stop();
+        _autoSaveTimer.Start();
+    }
+
+    // =========================================================================
+    //  ENGINE CALLBACKS
+    // =========================================================================
+
+    private void OnEngineSceneChanged(int pageIdx)
+    {
+        MarkDirty();
+        RefreshUndoRedoButtons();
+        ScheduleThumbnailRefresh(pageIdx);
+    }
+
+    private async void OnEngineActivePageChanged(int pageIdx)
+    {
+        if (pageIdx < 0 || pageIdx >= _pages.Count) return;
+        _currentPageIndex = pageIdx;
+        UpdateHeaderUi();
+        RefreshPagesSidebarHighlight();
+        SyncPaperPopupState();
+        await EnsureVisiblePdfBackgroundsAsync(pageIdx);
+    }
+
+    private void OnEngineZoomChanged(float zoom)
+    {
+        // Smoothly auto-hide Pages Sidebar when zooming in closer, and auto-show when zooming back out
+        if (zoom > 1.12f && _pagesPaneVisible)
+        {
+            _pagesPaneVisible = false;
+            UiMotion.AnimateSidebarVisibility(PagesSidebarBorder, show: false, expandedWidth: 206);
+            ButtonMotion.SetIsActive(BtnPagesPane, false);
+        }
+        else if (zoom <= 1.02f && !_pagesPaneVisible)
+        {
+            _pagesPaneVisible = true;
+            UiMotion.AnimateSidebarVisibility(PagesSidebarBorder, show: true, expandedWidth: 206);
+            ButtonMotion.SetIsActive(BtnPagesPane, true);
+            RefreshPagesSidebarHighlight();
+        }
+    }
+
+    private async void OnAutoAppendPageRequested()
+    {
+        if (_isAppendingPage || _manifest is null) return;
+        var now = DateTime.UtcNow;
+        if ((now - _lastAutoAppendUtc).TotalMilliseconds < 650) return;
+
+        _isAppendingPage = true;
+        _lastAutoAppendUtc = now;
+        try
+        {
+            var lastPage = _pages.Count > 0 ? _pages[^1] : null;
+            bool lastIsPdf = lastPage?.Entities.OfType<PdfPageEntity>().Any() == true;
+
+            PaperConfig nextPaper = lastPage is null
+                ? new PaperConfig(Pattern: PaperPattern.MathGrid)
+                : lastIsPdf
+                    ? new PaperConfig(
+                        Pattern: PaperPattern.MathGrid,
+                        IsLandscape: lastPage.Paper.IsLandscape,
+                        BackgroundHex: "#FDFCFA",
+                        CustomWidthPx: lastPage.Paper.CustomWidthPx,
+                        CustomHeightPx: lastPage.Paper.CustomHeightPx)
+                    : lastPage.Paper;
+
+            var nextPage = new PageModel { Paper = nextPaper };
+            nextPage.Layers.Add(new LayerNode { Name = "Ink Layer", Order = 0 });
+            _pages.Add(nextPage);
+            _manifest.PageOrder.Add(nextPage.Id);
+
+            InkHost.AppendPage(nextPage.Paper);
+            AddPageSidebarRow(_pages.Count - 1);
+            UpdateSinglePageThumbnailVisual(_pages.Count - 1);
+            UpdateHeaderUi();
+            RefreshPagesSidebarHighlight();
+            MarkDirty();
+            await SaveCurrentNoteAsync();
+        }
+        finally
+        {
+            _isAppendingPage = false;
+        }
+    }
+
+    private void OnTextInsertRequested(TextInsertRequest req)
+    {
+        _pendingTextRequest = req;
+        var dpi = VisualTreeHelper.GetDpi(this);
+        TextInputPopup.HorizontalOffset = Math.Max(8, req.ScreenX / dpi.DpiScaleX);
+        TextInputPopup.VerticalOffset = Math.Max(8, req.ScreenY / dpi.DpiScaleY);
+        InlineTextBox.Text = string.Empty;
+        TextInputPopup.IsOpen = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+        {
+            InlineTextBox.Focus();
+            Keyboard.Focus(InlineTextBox);
+        });
+    }
+
+    private void OnInlineTextKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            CommitInlineText();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Escape)
+        {
+            TextInputPopup.IsOpen = false;
+            _pendingTextRequest = null;
+            e.Handled = true;
+        }
+    }
+
+    private void OnCommitInlineTextClick(object sender, RoutedEventArgs e) => CommitInlineText();
+
+    private void CommitInlineText()
+    {
+        if (_pendingTextRequest is { } req && !string.IsNullOrWhiteSpace(InlineTextBox.Text))
+        {
+            InkHost.AddText(req.PageIndex, req.LocalX, req.LocalY, 20f, InlineTextBox.Text.Trim());
+            MarkDirty();
+            RefreshUndoRedoButtons();
+        }
+        TextInputPopup.IsOpen = false;
+        _pendingTextRequest = null;
+        FocusCanvasDelayed();
+    }
+
+    // =========================================================================
+    //  SYNCHRONIZED TOOL STATE MACHINE (INK / ERASER / SHAPE / SELECT / LASERPOINT)
+    // =========================================================================
+
+    private void SetActiveToolMode(V2ToolMode nextTool)
+    {
+        if (_activeTool == V2ToolMode.Laserpoint && nextTool != V2ToolMode.Laserpoint)
+        {
+            InkHost.ClearLaserStrokes();
+        }
+        if (!IsSelectMode(nextTool) && IsSelectMode(_activeTool))
+        {
+            InkHost.ClearSelection();
+        }
+
+        _activeTool = nextTool;
+        SyncUiFromState();
+        ApplyToolsToEngine();
+    }
+
+    private static bool IsSelectMode(V2ToolMode mode) => mode is V2ToolMode.SelectLasso or V2ToolMode.SelectRect;
+
+    private void ApplyToolsToEngine()
+    {
+        if (!InkHost.IsEngineReady) return;
+        InkHost.SetPen(ActivePen);
+        InkHost.SetTool(_activeTool, _eraserRadiusPx, _eraserWholeStroke);
+        if (_activeTool == V2ToolMode.Shape)
+        {
+            InkHost.SetShapeMode(_activeShapeKind, _activeShapeFilled);
+        }
+        InkHost.SetRulerVisible(_rulerVisible);
+    }
+
+    private void SyncUiFromState()
+    {
+        _suppressUiEvents = true;
+        try
+        {
+            RefreshPenPresetVisuals();
+
+            var pen = ActivePen;
+            WidthBadgeText.Text = $"{pen.WidthMm:0.0}mm";
+            OpacityBadgeText.Text = $"{pen.Opacity * 100.0:0}%";
+            ButtonMotion.SetIsActive(BtnPenModeWidth, !_penSliderOpacityMode);
+            ButtonMotion.SetIsActive(BtnPenModeOpacity, _penSliderOpacityMode);
+            SyncUnifiedPenSliderRangeAndValue(animateThumb: PenPopup.IsOpen);
+            UpdatePenStrokePreview(animate: PenPopup.IsOpen);
+
+            Button[] nibBtns = [BtnNibBallpoint, BtnNibPencil, BtnNibCalligraphy, BtnNibHlRound, BtnNibHlChisel];
+            foreach (var b in nibBtns)
+            {
+                string tag = b.Tag as string ?? string.Empty;
+                bool match = string.Equals(tag, pen.Kind.ToString(), StringComparison.Ordinal)
+                    || (tag == "Calligraphy" && pen.Kind == PenKind.Fountain);
+                ButtonMotion.SetIsActive(b, match);
+            }
+
+            bool matchedPresetSwatch = false;
+            foreach (Button sw in ColorSwatchesPanel.Children)
+            {
+                if (ReferenceEquals(sw, _rainbowCustomColorBtn)) continue;
+                bool sel = string.Equals(sw.Tag as string, pen.ColorHex, StringComparison.OrdinalIgnoreCase);
+                if (sel) matchedPresetSwatch = true;
+                ButtonMotion.SetIsActive(sw, sel);
+            }
+            if (_rainbowCustomColorBtn is not null)
+            {
+                ButtonMotion.SetIsActive(_rainbowCustomColorBtn, !matchedPresetSwatch);
+            }
+
+            ButtonMotion.SetIsActive(BtnPagesPane, _pagesPaneVisible);
+            ButtonMotion.SetIsActive(BtnRuler, _rulerVisible);
+            ButtonMotion.SetIsActive(BtnInk, _activeTool == V2ToolMode.Pen);
+            ButtonMotion.SetIsActive(BtnShapes, _activeTool is V2ToolMode.Shape or V2ToolMode.Text);
+            ButtonMotion.SetIsActive(BtnEraser, _activeTool is V2ToolMode.EraserWhole or V2ToolMode.EraserPrecision);
+            ButtonMotion.SetIsActive(BtnSelect, IsSelectMode(_activeTool));
+            ButtonMotion.SetIsActive(BtnLaserpoint, _activeTool == V2ToolMode.Laserpoint);
+
+            foreach (var sb in _shapeGridButtons)
+            {
+                if (sb.Tag is ShapeGridDescriptor d)
+                {
+                    bool active = d.IsText
+                        ? _activeTool == V2ToolMode.Text
+                        : (_activeTool == V2ToolMode.Shape && d.Kind == _activeShapeKind && d.Filled == _activeShapeFilled);
+                    ButtonMotion.SetIsActive(sb, active);
+                }
+            }
+
+            ButtonMotion.SetIsActive(BtnEraserStrokeMode, _eraserWholeStroke);
+            ButtonMotion.SetIsActive(BtnEraserSegmentMode, !_eraserWholeStroke);
+            EraserRadiusSlider.Value = Math.Clamp(_eraserRadiusPx, EraserRadiusSlider.Minimum, EraserRadiusSlider.Maximum);
+            EraserRadiusText.Text = $"{_eraserRadiusPx:0}";
+
+            ButtonMotion.SetIsActive(BtnSelectLassoMode, _selectLasso);
+            ButtonMotion.SetIsActive(BtnSelectRectMode, !_selectLasso);
+
+            SyncPaperPopupState();
+        }
+        finally
+        {
+            _suppressUiEvents = false;
+        }
+    }
+
+    private void SyncPaperPopupState()
+    {
+        if (_pages.Count == 0) return;
+        int idx = Math.Clamp(_currentPageIndex, 0, _pages.Count - 1);
+        var paper = _pages[idx].Paper;
+
+        bool prevSuppress = _suppressUiEvents;
+        _suppressUiEvents = true;
+        try
+        {
+            HideBorderLinesCheck.IsChecked = paper.LineOpacity <= 0.28f;
+            ButtonMotion.SetIsActive(BtnPortrait, !paper.IsLandscape);
+            ButtonMotion.SetIsActive(BtnLandscape, paper.IsLandscape);
+            ButtonMotion.SetIsActive(BtnPagesPaneOn, _pagesPaneVisible);
+            ButtonMotion.SetIsActive(BtnPagesPaneOff, !_pagesPaneVisible);
+
+            foreach (var (tileBorder, preset) in _paperTiles)
+            {
+                bool match = preset.Pattern == paper.Pattern
+                    && (preset.Pattern == PaperPattern.Blank
+                        || Math.Abs(preset.SpacingMm - paper.LineSpacingMm) < 0.6f);
+                tileBorder.BorderBrush = match
+                    ? new SolidColorBrush(Color.FromRgb(11, 92, 173))
+                    : new SolidColorBrush(Color.FromRgb(209, 213, 219));
+                tileBorder.BorderThickness = new Thickness(match ? 2 : 1);
+            }
+
+            foreach (Button sw in PaperBgColorsPanel.Children)
+            {
+                if (sw.Tag is ValueTuple<string, bool> info)
+                {
+                    bool sel = paper.IsBlackPaper == info.Item2
+                        && (!paper.IsBlackPaper
+                            ? string.Equals(info.Item1, paper.BackgroundHex, StringComparison.OrdinalIgnoreCase)
+                            : info.Item2);
+                    ButtonMotion.SetIsActive(sw, sel);
+                }
+            }
+        }
+        finally
+        {
+            _suppressUiEvents = prevSuppress;
+        }
+    }
+
+    private void UpdateHeaderUi()
+    {
+        if (_manifest is not null)
+        {
+            NoteTitleBox.Text = _manifest.Title;
+            Title = $"{_manifest.Title} ({_currentPageIndex + 1}/{Math.Max(1, _pages.Count)}) — StitchInk v2";
+        }
+        PageCounterText.Text = $"({_currentPageIndex + 1}/{Math.Max(1, _pages.Count)})";
+    }
+
+    private void RefreshUndoRedoButtons()
+    {
+        if (!InkHost.IsEngineReady) return;
+        var stats = InkHost.GetTelemetry();
+        UndoBtn.IsEnabled = stats.CanUndo != 0;
+        RedoBtn.IsEnabled = stats.CanRedo != 0;
+    }
+
+    // =========================================================================
+    //  SIDEBAR & TOOLBAR ACTIONS
+    // =========================================================================
+
+    private void OnToggleSidebarPopup(object sender, RoutedEventArgs e)
+    {
+        SidebarPopup.IsOpen = !SidebarPopup.IsOpen;
+    }
+
+    private void OnToggleActionsPopup(object sender, RoutedEventArgs e)
+    {
+        SidebarPopup.IsOpen = false;
+        ActionsPopup.IsOpen = !ActionsPopup.IsOpen;
+    }
+
+    private void OnSidebarSettingsClick(object sender, RoutedEventArgs e)
+    {
+        SidebarPopup.IsOpen = false;
+        SyncPaperPopupState();
+        PaperPopup.IsOpen = true;
+    }
+
+    private void OnToggleFullScreenClick(object sender, RoutedEventArgs e)
+    {
+        SidebarPopup.IsOpen = false;
+        ToggleFullScreen();
+        FocusCanvasDelayed();
+    }
+
+    private void ToggleFullScreen()
+    {
+        if (!_isFullScreen)
+        {
+            _savedWindowStyle = WindowStyle;
+            _savedWindowState = WindowState;
+            WindowStyle = WindowStyle.None;
+            WindowState = WindowState.Maximized;
+            _isFullScreen = true;
+        }
+        else
+        {
+            WindowStyle = _savedWindowStyle;
+            WindowState = _savedWindowState;
+            _isFullScreen = false;
+        }
+    }
+
+    private void OnHelpClick(object sender, RoutedEventArgs e)
+    {
+        SidebarPopup.IsOpen = false;
+        MessageBox.Show(
+            this,
+            "Phím tắt & Tính năng StitchInk v2:\n\n" +
+            "• I : Bút viết (Ink)\n" +
+            "• E : Tẩy (mặc định Tẩy cả nét, nhấn lại mở cài đặt Tẩy đoạn)\n" +
+            "• S : Chọn vùng (Lasso / Hình chữ nhật, kéo để di chuyển, Del để xóa)\n" +
+            "• L : Laserpoint (viết nháp bằng màu/nét bút, đổi tool sẽ tự xóa)\n" +
+            "• Ctrl+Z / Ctrl+Y : Hoàn tác / Làm lại\n" +
+            "• Ctrl+S : Lưu ghi chú   • Ctrl+0 : Zoom 100%   • F11 : Toàn màn hình\n" +
+            "• Đầu tẩy hoặc nút thân bút tự động chuyển Tẩy tức thì không cần nhấc bút.",
+            "Hướng dẫn nhanh — StitchInk v2",
+            MessageBoxButton.OK,
+            MessageBoxImage.Information);
+        FocusCanvasDelayed();
+    }
+
+    private void OnTogglePageJumpPopup(object sender, RoutedEventArgs e)
+    {
+        ActionsPopup.IsOpen = false;
+        PageJumpListPanel.Children.Clear();
+        var itemStyle = (Style)Application.Current.FindResource("PopupMenuBtn");
+        for (int i = 0; i < _pages.Count; i++)
+        {
+            int targetIdx = i;
+            bool hasPdf = _pages[i].Entities.OfType<PdfPageEntity>().Any();
+            var btn = new Button
+            {
+                Style = itemStyle,
+                Content = hasPdf ? $"Trang {i + 1}  (PDF)" : $"Trang {i + 1}"
+            };
+            ButtonMotion.SetIsActive(btn, i == _currentPageIndex);
+            btn.Click += (_, _) =>
+            {
+                PageJumpPopup.IsOpen = false;
+                InkHost.ScrollToPage(targetIdx);
+                FocusCanvasDelayed();
+            };
+            PageJumpListPanel.Children.Add(btn);
+        }
+        PageJumpPopup.IsOpen = true;
+    }
+
+    private void OnTogglePagesPaneClick(object sender, RoutedEventArgs e)
+    {
+        _pagesPaneVisible = !_pagesPaneVisible;
+        UiMotion.AnimateSidebarVisibility(PagesSidebarBorder, _pagesPaneVisible, expandedWidth: 206);
+        ButtonMotion.SetIsActive(BtnPagesPane, _pagesPaneVisible);
+        FocusCanvasDelayed();
+    }
+
+    private void OnTogglePaperPopup(object sender, RoutedEventArgs e)
+    {
+        SyncPaperPopupState();
+        PaperPopup.IsOpen = !PaperPopup.IsOpen;
+    }
+
+    private void OnToggleShapesPopup(object sender, RoutedEventArgs e) => ShapesPopup.IsOpen = !ShapesPopup.IsOpen;
+
+    private void OnToggleRulerClick(object sender, RoutedEventArgs e)
+    {
+        _rulerVisible = !_rulerVisible;
+        InkHost.SetRulerVisible(_rulerVisible);
+        SyncUiFromState();
+        FocusCanvasDelayed();
+    }
+
+    private void OnSelectInkClick(object sender, RoutedEventArgs e)
+    {
+        SetActiveToolMode(V2ToolMode.Pen);
+        FocusCanvasDelayed();
+    }
+
+    private void OnEraserButtonClick(object sender, RoutedEventArgs e)
+    {
+        bool alreadyErasing = _activeTool is V2ToolMode.EraserWhole or V2ToolMode.EraserPrecision;
+        var next = _eraserWholeStroke ? V2ToolMode.EraserWhole : V2ToolMode.EraserPrecision;
+        SetActiveToolMode(next);
+
+        if (alreadyErasing)
+        {
+            EraserPopup.IsOpen = !EraserPopup.IsOpen;
+        }
+        else
+        {
+            FocusCanvasDelayed();
+        }
+    }
+
+    private void OnSelectEraserStrokeMode(object sender, RoutedEventArgs e)
+    {
+        _eraserWholeStroke = true;
+        SetActiveToolMode(V2ToolMode.EraserWhole);
+        EraserPopup.IsOpen = false;
+    }
+
+    private void OnSelectEraserSegmentMode(object sender, RoutedEventArgs e)
+    {
+        _eraserWholeStroke = false;
+        SetActiveToolMode(V2ToolMode.EraserPrecision);
+        EraserPopup.IsOpen = false;
+    }
+
+    private void OnEraserRadiusChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_suppressUiEvents || !IsLoaded) return;
+        _eraserRadiusPx = (float)e.NewValue;
+        EraserRadiusText.Text = $"{_eraserRadiusPx:0}";
+        InkHost.SetTool(_activeTool, _eraserRadiusPx, _eraserWholeStroke);
+    }
+
+    private void OnSelectButtonClick(object sender, RoutedEventArgs e)
+    {
+        bool alreadySelecting = IsSelectMode(_activeTool);
+        var next = _selectLasso ? V2ToolMode.SelectLasso : V2ToolMode.SelectRect;
+        SetActiveToolMode(next);
+
+        if (alreadySelecting)
+        {
+            SelectPopup.IsOpen = !SelectPopup.IsOpen;
+        }
+        else
+        {
+            FocusCanvasDelayed();
+        }
+    }
+
+    private void OnSelectLassoMode(object sender, RoutedEventArgs e)
+    {
+        _selectLasso = true;
+        SetActiveToolMode(V2ToolMode.SelectLasso);
+        SelectPopup.IsOpen = false;
+    }
+
+    private void OnSelectRectMode(object sender, RoutedEventArgs e)
+    {
+        _selectLasso = false;
+        SetActiveToolMode(V2ToolMode.SelectRect);
+        SelectPopup.IsOpen = false;
+    }
+
+    private void OnDeleteSelectionClick(object sender, RoutedEventArgs e)
+    {
+        SelectPopup.IsOpen = false;
+        InkHost.DeleteSelection();
+        MarkDirty();
+        RefreshUndoRedoButtons();
+    }
+
+    private void OnClearSelectionClick(object sender, RoutedEventArgs e)
+    {
+        SelectPopup.IsOpen = false;
+        InkHost.ClearSelection();
+    }
+
+    private void OnEngineSelectionChanged(bool hasSelection, int count)
+    {
+        bool changed = _hasActiveSelection != hasSelection;
+        _hasActiveSelection = hasSelection;
+        BtnSelPaste.IsEnabled = !string.IsNullOrWhiteSpace(_selectionClipboardJson);
+
+        if (changed)
+        {
+            if (hasSelection)
+                UiMotion.CrossFadeToolbar(SelectionTopToolbarBorder, NormalTopToolbarBorder, slideFromTop: true);
+            else
+                UiMotion.CrossFadeToolbar(NormalTopToolbarBorder, SelectionTopToolbarBorder, slideFromTop: false);
+        }
+
+        if (!hasSelection)
+        {
+            RecognizePopup.IsOpen = false;
+        }
+    }
+
+    private void OnSelectionDoneToInkClick(object sender, RoutedEventArgs e)
+    {
+        RecognizePopup.IsOpen = false;
+        InkHost.ClearSelection();
+        SetActiveToolMode(V2ToolMode.Pen);
+        FocusCanvasDelayed();
+    }
+
+    private void OnSelectionCutClick(object sender, RoutedEventArgs e)
+    {
+        if (!CopySelectionToClipboard()) return;
+        InkHost.DeleteSelection();
+        MarkDirty();
+        RefreshUndoRedoButtons();
+    }
+
+    private void OnSelectionCopyClick(object sender, RoutedEventArgs e)
+    {
+        CopySelectionToClipboard();
+    }
+
+    private bool CopySelectionToClipboard()
+    {
+        string json = InkHost.ExportSelectionJson();
+        var dto = InkEngineDtos.DeserializePayload(json);
+        int total = (dto.Strokes?.Count ?? 0) + (dto.Shapes?.Count ?? 0) + (dto.Texts?.Count ?? 0);
+        if (total == 0) return false;
+
+        _selectionClipboardJson = json;
+        _pasteCountSinceCopy = 0;
+        BtnSelPaste.IsEnabled = true;
+
+        var textPieces = dto.Texts?.Where(t => !string.IsNullOrWhiteSpace(t.Text)).Select(t => t.Text).ToList();
+        if (textPieces is { Count: > 0 })
+        {
+            try { Clipboard.SetText(string.Join(Environment.NewLine, textPieces)); } catch { }
+        }
+        return true;
+    }
+
+    private void OnSelectionPasteClick(object sender, RoutedEventArgs e)
+    {
+        PasteSelectionFromClipboard();
+    }
+
+    private void PasteSelectionFromClipboard()
+    {
+        if (string.IsNullOrWhiteSpace(_selectionClipboardJson) || _pages.Count == 0) return;
+        _pasteCountSinceCopy++;
+        float offset = 24f * _pasteCountSinceCopy;
+        int idx = Math.Clamp(_currentPageIndex, 0, _pages.Count - 1);
+        InkHost.PasteToPageJson(idx, _selectionClipboardJson, offset, offset);
+        MarkDirty();
+        RefreshUndoRedoButtons();
+    }
+
+    private void OnSelectionCloneClick(object sender, RoutedEventArgs e)
+    {
+        InkHost.CloneSelection(24f, 24f);
+        MarkDirty();
+        RefreshUndoRedoButtons();
+    }
+
+    private async void OnSelectionRecognizeClick(object sender, RoutedEventArgs e)
+    {
+        var dto = InkEngineDtos.DeserializePayload(InkHost.ExportSelectionJson());
+        _recognizeSourceStrokes = dto.Strokes ?? [];
+
+        if (_recognizeSourceStrokes.Count == 0)
+        {
+            MessageBox.Show(this, "Vùng chọn chưa có nét chữ viết tay nào để nhận dạng.", "Recognize",
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        RecognizeStatusText.Text = "Đang nhận dạng...";
+        RecognizedResultBox.Text = string.Empty;
+        RecognizeCandidatesPanel.Children.Clear();
+        RecognizePopup.IsOpen = true;
+
+        var outcome = await HandwritingRecognitionService.RecognizeStrokesAsync(_recognizeSourceStrokes);
+        if (outcome.Succeeded)
+        {
+            RecognizeStatusText.Text = $"{_recognizeSourceStrokes.Count} nét";
+            RecognizedResultBox.Text = outcome.Text;
+            RecognizedResultBox.Focus();
+            RecognizedResultBox.SelectAll();
+
+            if (outcome.Candidates.Count > 1)
+            {
+                foreach (var cand in outcome.Candidates)
+                {
+                    var chip = new Button
+                    {
+                        Style = (Style)FindResource("StudioToolBtn"),
+                        Content = cand,
+                        Padding = new Thickness(8, 3, 8, 3),
+                        Margin = new Thickness(0, 2, 5, 2),
+                        FontSize = 11.5
+                    };
+                    chip.Click += (_, _) => RecognizedResultBox.Text = cand;
+                    RecognizeCandidatesPanel.Children.Add(chip);
+                }
+            }
+        }
+        else
+        {
+            RecognizeStatusText.Text = "Không nhận dạng được";
+            RecognizedResultBox.Text = outcome.ErrorMessage ?? "Không có kết quả.";
+        }
+    }
+
+    private void OnCopyRecognizedTextClick(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(RecognizedResultBox.Text)) return;
+        try { Clipboard.SetText(RecognizedResultBox.Text.Trim()); } catch { }
+        RecognizeStatusText.Text = "Đã sao chép";
+    }
+
+    private void OnReplaceInkWithRecognizedTextClick(object sender, RoutedEventArgs e)
+    {
+        string text = RecognizedResultBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            RecognizePopup.IsOpen = false;
+            return;
+        }
+
+        var dto = InkEngineDtos.DeserializePayload(InkHost.ExportSelectionJson());
+        var strokes = dto.Strokes ?? [];
+        float minX = 80f, minY = 80f, maxY = 120f;
+        uint colorArgb = InkEngineDtos.HexToArgb(ActivePen.ColorHex);
+
+        if (strokes.Count > 0)
+        {
+            minX = strokes.SelectMany(s => s.Points).Min(p => p.X);
+            minY = strokes.SelectMany(s => s.Points).Min(p => p.Y);
+            maxY = strokes.SelectMany(s => s.Points).Max(p => p.Y);
+            colorArgb = strokes[0].ColorArgb;
+        }
+
+        float estFontSize = Math.Clamp((maxY - minY) * 0.62f, 15f, 36f);
+        var nextTexts = new List<RustEngineTextDto>(dto.Texts ?? [])
+        {
+            new(Id: string.Empty, X: minX, Y: minY, FontSizePx: estFontSize, ColorArgb: colorArgb, Text: text)
+        };
+
+        var updated = new RustPagePayloadDto([], dto.Shapes ?? [], nextTexts);
+        InkHost.ReplaceSelectionJson(InkEngineDtos.SerializePayload(updated), selectInserted: false);
+        RecognizePopup.IsOpen = false;
+        MarkDirty();
+        RefreshUndoRedoButtons();
+    }
+
+    private void OnLaserpointClick(object sender, RoutedEventArgs e)
+    {
+        SetActiveToolMode(V2ToolMode.Laserpoint);
+        FocusCanvasDelayed();
+    }
+
+    private void OnSelectPenNib(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button b || b.Tag is not string tag || !Enum.TryParse<PenKind>(tag, out var kind))
+            return;
+
+        bool targetHl = kind is PenKind.HighlighterChisel or PenKind.HighlighterRound;
+        bool prevHl = ActivePen.Kind is PenKind.HighlighterChisel or PenKind.HighlighterRound;
+        float nextW = targetHl ? Math.Max(5.0f, ActivePen.WidthMm) : (prevHl ? 0.9f : ActivePen.WidthMm);
+        float nextOp = targetHl ? Math.Min(0.55f, ActivePen.Opacity) : (prevHl ? 1.0f : ActivePen.Opacity);
+
+        ActivePen = ActivePen with { Kind = kind, WidthMm = nextW, Opacity = nextOp };
+        SetActiveToolMode(V2ToolMode.Pen);
+    }
+
+    private void OnSwatchClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button b || b.Tag is not string hex) return;
+        ActivePen = ActivePen with { ColorHex = hex };
+        // Keep Shape/Text/Laserpoint active if currently selected (Shape follows active pen color/width/opacity);
+        // otherwise return to Ink (Pen).
+        if (_activeTool is not (V2ToolMode.Shape or V2ToolMode.Text or V2ToolMode.Laserpoint))
+        {
+            _activeTool = V2ToolMode.Pen;
+        }
+        SyncUiFromState();
+        ApplyToolsToEngine();
+    }
+
+    private void OnUnifiedPenSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_suppressUiEvents || !IsLoaded) return;
+
+        if (_penSliderOpacityMode)
+        {
+            ActivePen = ActivePen with { Opacity = (float)(e.NewValue / 100.0) };
+            OpacityBadgeText.Text = $"{e.NewValue:0}%";
+        }
+        else
+        {
+            ActivePen = ActivePen with { WidthMm = (float)e.NewValue };
+            WidthBadgeText.Text = $"{ActivePen.WidthMm:0.0}mm";
+            RefreshPenPresetVisuals();
+        }
+
+        UpdatePenStrokePreview(animate: true);
+        InkHost.SetPen(ActivePen);
+    }
+
+    private void OnSelectWidthSliderMode(object sender, RoutedEventArgs e)
+    {
+        if (!_penSliderOpacityMode) return;
+        _penSliderOpacityMode = false;
+        ButtonMotion.SetIsActive(BtnPenModeWidth, true);
+        ButtonMotion.SetIsActive(BtnPenModeOpacity, false);
+        SyncUnifiedPenSliderRangeAndValue(animateThumb: true);
+    }
+
+    private void OnSelectOpacitySliderMode(object sender, RoutedEventArgs e)
+    {
+        if (_penSliderOpacityMode) return;
+        _penSliderOpacityMode = true;
+        ButtonMotion.SetIsActive(BtnPenModeWidth, false);
+        ButtonMotion.SetIsActive(BtnPenModeOpacity, true);
+        SyncUnifiedPenSliderRangeAndValue(animateThumb: true);
+    }
+
+    private void SyncUnifiedPenSliderRangeAndValue(bool animateThumb)
+    {
+        bool prevSuppress = _suppressUiEvents;
+        _suppressUiEvents = true;
+        try
+        {
+            double targetVal;
+            if (_penSliderOpacityMode)
+            {
+                PenUnifiedSlider.Minimum = 15.0;
+                PenUnifiedSlider.Maximum = 100.0;
+                targetVal = Math.Clamp(ActivePen.Opacity * 100.0, 15.0, 100.0);
+            }
+            else
+            {
+                PenUnifiedSlider.Minimum = 0.3;
+                PenUnifiedSlider.Maximum = 12.0;
+                targetVal = Math.Clamp(ActivePen.WidthMm, 0.3, 12.0);
+            }
+
+            if (animateThumb)
+            {
+                var anim = new DoubleAnimation(targetVal, TimeSpan.FromMilliseconds(180))
+                {
+                    EasingFunction = new QuinticEase { EasingMode = EasingMode.EaseOut },
+                    FillBehavior = FillBehavior.Stop
+                };
+                anim.Completed += (_, _) =>
+                {
+                    bool s = _suppressUiEvents;
+                    _suppressUiEvents = true;
+                    PenUnifiedSlider.Value = targetVal;
+                    _suppressUiEvents = s;
+                };
+                PenUnifiedSlider.BeginAnimation(System.Windows.Controls.Primitives.RangeBase.ValueProperty, anim);
+            }
+            else
+            {
+                PenUnifiedSlider.BeginAnimation(System.Windows.Controls.Primitives.RangeBase.ValueProperty, null);
+                PenUnifiedSlider.Value = targetVal;
+            }
+        }
+        finally
+        {
+            _suppressUiEvents = prevSuppress;
+        }
+    }
+
+    private void OnToggleCustomColorBar(object sender, RoutedEventArgs e)
+    {
+        bool show = CustomColorBar.Visibility != Visibility.Visible;
+        UiMotion.AnimateCollapsiblePanel(CustomColorBar, show);
+    }
+
+    private void OnCustomHueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (_suppressUiEvents || !IsLoaded) return;
+        Color c = ColorFromHue(e.NewValue);
+        string hex = $"#{c.R:X2}{c.G:X2}{c.B:X2}";
+        CustomHexText.Text = hex;
+        ActivePen = ActivePen with { ColorHex = hex };
+        if (_activeTool is not (V2ToolMode.Shape or V2ToolMode.Text or V2ToolMode.Laserpoint))
+        {
+            _activeTool = V2ToolMode.Pen;
+        }
+        SyncUiFromState();
+        ApplyToolsToEngine();
+    }
+
+    private static Color ColorFromHue(double hueDeg)
+    {
+        double h = ((hueDeg % 360.0) + 360.0) % 360.0 / 60.0;
+        double x = 1.0 - Math.Abs((h % 2.0) - 1.0);
+        var (r, g, b) = h switch
+        {
+            < 1 => (1.0, x, 0.0),
+            < 2 => (x, 1.0, 0.0),
+            < 3 => (0.0, 1.0, x),
+            < 4 => (0.0, x, 1.0),
+            < 5 => (x, 0.0, 1.0),
+            _ => (1.0, 0.0, x)
+        };
+        return Color.FromRgb((byte)Math.Round(r * 255), (byte)Math.Round(g * 255), (byte)Math.Round(b * 255));
+    }
+
+    private void UpdatePenStrokePreview(bool animate)
+    {
+        var pen = ActivePen;
+        Color c = ParseColorOrDefault(pen.ColorHex, Colors.Black);
+        double lum = 0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B;
+        Color backdrop = lum > 232 ? Color.FromRgb(30, 41, 59) : Color.FromArgb(0, 255, 255, 255);
+
+        double targetThick = Math.Clamp(1.6 + pen.WidthMm * 1.95, 1.6, 25.0);
+        double targetOpacity = Math.Clamp(pen.Opacity, 0.15, 1.0);
+
+        PenLineCap cap = pen.Kind == PenKind.HighlighterChisel ? PenLineCap.Flat : PenLineCap.Round;
+        PenStrokePreviewPath.StrokeStartLineCap = cap;
+        PenStrokePreviewPath.StrokeEndLineCap = cap;
+
+        var strokeBrush = PenStrokePreviewPath.Stroke as SolidColorBrush;
+        if (strokeBrush is null || strokeBrush.IsFrozen)
+        {
+            strokeBrush = new SolidColorBrush(c);
+            PenStrokePreviewPath.Stroke = strokeBrush;
+        }
+
+        if (animate)
+        {
+            var dur = TimeSpan.FromMilliseconds(140);
+            var ease = new QuinticEase { EasingMode = EasingMode.EaseOut };
+            PenStrokePreviewPath.BeginAnimation(Shape.StrokeThicknessProperty,
+                new DoubleAnimation(targetThick, dur) { EasingFunction = ease });
+            PenStrokePreviewPath.BeginAnimation(UIElement.OpacityProperty,
+                new DoubleAnimation(targetOpacity, dur) { EasingFunction = ease });
+            strokeBrush.BeginAnimation(SolidColorBrush.ColorProperty,
+                new ColorAnimation(c, dur) { EasingFunction = ease });
+            UiMotion.AnimateBorderBackground(StrokePreviewHost, backdrop, 150);
+        }
+        else
+        {
+            PenStrokePreviewPath.BeginAnimation(Shape.StrokeThicknessProperty, null);
+            PenStrokePreviewPath.BeginAnimation(UIElement.OpacityProperty, null);
+            strokeBrush.BeginAnimation(SolidColorBrush.ColorProperty, null);
+            PenStrokePreviewPath.StrokeThickness = targetThick;
+            PenStrokePreviewPath.Opacity = targetOpacity;
+            strokeBrush.Color = c;
+            UiMotion.AnimateBorderBackground(StrokePreviewHost, backdrop, 100);
+        }
+    }
+
+    private void OnSelectPaperPresetTile(PaperPresetDescriptor preset)
+    {
+        if (_pages.Count == 0) return;
+        int idx = Math.Clamp(_currentPageIndex, 0, _pages.Count - 1);
+        _pages[idx].Paper = _pages[idx].Paper with
+        {
+            Pattern = preset.Pattern,
+            LineSpacingMm = preset.SpacingMm
+        };
+        InkHost.SetPagePaper(idx, _pages[idx].Paper);
+        SyncPaperPopupState();
+        UpdateSinglePageThumbnailVisual(idx);
+        MarkDirty();
+    }
+
+    private void OnPortraitClick(object sender, RoutedEventArgs e) => SetPageOrientation(isLandscape: false);
+    private void OnLandscapeClick(object sender, RoutedEventArgs e) => SetPageOrientation(isLandscape: true);
+
+    private void SetPageOrientation(bool isLandscape)
+    {
+        if (_pages.Count == 0) return;
+
+        bool anyChanged = false;
+        for (int i = 0; i < _pages.Count; i++)
+        {
+            var cur = _pages[i].Paper;
+            var (curW, curH) = cur.GetLogicalSize();
+            bool currentlyLandscape = cur.CustomWidthPx is > 100f && cur.CustomHeightPx is > 100f
+                ? curW > curH
+                : cur.IsLandscape;
+
+            if (cur.IsLandscape == isLandscape && currentlyLandscape == isLandscape)
+                continue;
+
+            float? nextCustomW = cur.CustomWidthPx;
+            float? nextCustomH = cur.CustomHeightPx;
+            if (nextCustomW is float cw && nextCustomH is float ch && cw > 100f && ch > 100f && currentlyLandscape != isLandscape)
+            {
+                (nextCustomW, nextCustomH) = (ch, cw);
+            }
+
+            _pages[i].Paper = cur with
+            {
+                IsLandscape = isLandscape,
+                CustomWidthPx = nextCustomW,
+                CustomHeightPx = nextCustomH
+            };
+            InkHost.SetPagePaper(i, _pages[i].Paper);
+            UpdateSinglePageThumbnailVisual(i);
+            anyChanged = true;
+        }
+
+        if (!anyChanged) return;
+
+        SyncPaperPopupState();
+        int activeIdx = Math.Clamp(_currentPageIndex, 0, _pages.Count - 1);
+        InkHost.ScrollToPage(activeIdx);
+        MarkDirty();
+    }
+
+    private void OnToggleBgColorStrip(object sender, RoutedEventArgs e)
+    {
+        bool show = PaperBgColorsBar.Visibility != Visibility.Visible;
+        UiMotion.AnimateCollapsiblePanel(PaperBgColorsBar, show);
+        ButtonMotion.SetIsActive(BtnPaperBgColor, show);
+    }
+
+    private void OnSelectPaperBackgroundColor(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button b || b.Tag is not ValueTuple<string, bool> info || _pages.Count == 0)
+            return;
+        int idx = Math.Clamp(_currentPageIndex, 0, _pages.Count - 1);
+        _pages[idx].Paper = _pages[idx].Paper with
+        {
+            BackgroundHex = info.Item1,
+            IsBlackPaper = info.Item2
+        };
+        InkHost.SetPagePaper(idx, _pages[idx].Paper);
+        SyncPaperPopupState();
+        UpdateSinglePageThumbnailVisual(idx);
+        MarkDirty();
+    }
+
+    private void OnHideBorderLinesChanged(object sender, RoutedEventArgs e)
+    {
+        if (_suppressUiEvents || !IsLoaded || _pages.Count == 0) return;
+        int idx = Math.Clamp(_currentPageIndex, 0, _pages.Count - 1);
+        bool hideBorders = HideBorderLinesCheck.IsChecked == true;
+        _pages[idx].Paper = _pages[idx].Paper with { LineOpacity = hideBorders ? 0.25f : 0.35f };
+        InkHost.SetPagePaper(idx, _pages[idx].Paper);
+        UpdateSinglePageThumbnailVisual(idx);
+        MarkDirty();
+    }
+
+    private void OnPagesPaneOnClick(object sender, RoutedEventArgs e)
+    {
+        if (!_pagesPaneVisible) OnTogglePagesPaneClick(sender, e);
+        SyncPaperPopupState();
+    }
+
+    private void OnPagesPaneOffClick(object sender, RoutedEventArgs e)
+    {
+        if (_pagesPaneVisible) OnTogglePagesPaneClick(sender, e);
+        SyncPaperPopupState();
+    }
+
+    private void OnResetZoomClick(object sender, RoutedEventArgs e)
+    {
+        PaperPopup.IsOpen = false;
+        InkHost.ResetCamera();
+        FocusCanvasDelayed();
+    }
+
+    private void OnUndoClick(object sender, RoutedEventArgs e)
+    {
+        InkHost.Undo();
+        MarkDirty();
+        RefreshUndoRedoButtons();
+        ScheduleThumbnailRefresh(_currentPageIndex);
+        FocusCanvasDelayed();
+    }
+
+    private void OnRedoClick(object sender, RoutedEventArgs e)
+    {
+        InkHost.Redo();
+        MarkDirty();
+        RefreshUndoRedoButtons();
+        ScheduleThumbnailRefresh(_currentPageIndex);
+        FocusCanvasDelayed();
+    }
+
+    private void OnClearPageClick(object sender, RoutedEventArgs e)
+    {
+        PaperPopup.IsOpen = false;
+        ActionsPopup.IsOpen = false;
+        if (_pages.Count == 0) return;
+        InkHost.ClearPage(_currentPageIndex);
+        MarkDirty();
+        RefreshUndoRedoButtons();
+        ScheduleThumbnailRefresh(_currentPageIndex);
+        FocusCanvasDelayed();
+    }
+
+    // =========================================================================
+    //  FILE / IMAGE / CAPTURE / PDF OPERATIONS
+    // =========================================================================
+
+    private async void OnSaveClick(object sender, RoutedEventArgs e)
+    {
+        _hasUnsavedChanges = true;
+        await SaveCurrentNoteAsync();
+        FocusCanvasDelayed();
+    }
+
+    private async void OnNewNoteClick(object sender, RoutedEventArgs e)
+    {
+        ActionsPopup.IsOpen = false;
+        await CreateNewNoteAsync($"Ghi chú {DateTime.Now:dd-MM HH:mm}");
+        FocusCanvasDelayed();
+    }
+
+    private void OnInsertImageClick(object sender, RoutedEventArgs e)
+    {
+        SidebarPopup.IsOpen = false;
+        var ofd = new OpenFileDialog
+        {
+            Title = "Chọn ảnh để chèn vào trang",
+            Filter = "Image Files (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp"
+        };
+        if (ofd.ShowDialog(this) != true)
+        {
+            FocusCanvasDelayed();
+            return;
+        }
+
+        try
+        {
+            var bmp = new BitmapImage();
+            bmp.BeginInit();
+            bmp.UriSource = new Uri(ofd.FileName, UriKind.Absolute);
+            bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.EndInit();
+            bmp.Freeze();
+            InsertBitmapSourceIntoCurrentPage(bmp);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Không thể chèn ảnh: {ex.Message}", "StitchInk v2", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        FocusCanvasDelayed();
+    }
+
+    private void OnCapturePhotoClick(object sender, RoutedEventArgs e)
+    {
+        SidebarPopup.IsOpen = false;
+        try
+        {
+            if (Clipboard.ContainsImage())
+            {
+                var clipImg = Clipboard.GetImage();
+                if (clipImg is not null)
+                {
+                    InsertBitmapSourceIntoCurrentPage(clipImg);
+                    FocusCanvasDelayed();
+                    return;
+                }
+            }
+
+            // Capture current primary screen area cleanly or let user pick image if clipboard is empty
+            var result = MessageBox.Show(
+                this,
+                "Bạn chưa có ảnh trong Clipboard (Win+Shift+S).\nNhấn OK để chụp nhanh màn hình hiện tại và chèn vào trang, hoặc Cancel để chọn file ảnh.",
+                "Capture Photo",
+                MessageBoxButton.OKCancel,
+                MessageBoxImage.Question);
+
+            if (result == MessageBoxResult.OK)
+            {
+                var captured = CapturePrimaryScreenBitmap();
+                if (captured is not null)
+                {
+                    InsertBitmapSourceIntoCurrentPage(captured);
+                }
+            }
+            else
+            {
+                OnInsertImageClick(sender, e);
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Lỗi Capture Photo: {ex.Message}", "StitchInk v2", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        FocusCanvasDelayed();
+    }
+
+    private void InsertBitmapSourceIntoCurrentPage(BitmapSource source)
+    {
+        if (!InkHost.IsEngineReady || _pages.Count == 0) return;
+
+        BitmapSource pbgra = source.Format == PixelFormats.Pbgra32
+            ? source
+            : new FormatConvertedBitmap(source, PixelFormats.Pbgra32, null, 0);
+
+        int pxW = pbgra.PixelWidth;
+        int pxH = pbgra.PixelHeight;
+        if (pxW <= 0 || pxH <= 0) return;
+
+        int stride = pxW * 4;
+        byte[] pixels = new byte[stride * pxH];
+        pbgra.CopyPixels(pixels, stride, 0);
+
+        int idx = Math.Clamp(_currentPageIndex, 0, _pages.Count - 1);
+        var (pageW, _) = _pages[idx].Paper.GetLogicalSize();
+        float targetW = Math.Min(pageW * 0.72f, Math.Max(140f, pxW));
+        float targetH = targetW * (pxH / (float)pxW);
+        float x = (pageW - targetW) * 0.5f;
+        float y = 80f;
+
+        InkHost.AddImageBgra(idx, x, y, targetW, targetH, pixels, pxW, pxH);
+        MarkDirty();
+    }
+
+    private static BitmapSource? CapturePrimaryScreenBitmap()
+    {
+        int w = (int)SystemParameters.PrimaryScreenWidth;
+        int h = (int)SystemParameters.PrimaryScreenHeight;
+        if (w <= 0 || h <= 0) return null;
+
+        IntPtr screenDc = NativeCapture.GetDC(IntPtr.Zero);
+        IntPtr memDc = NativeCapture.CreateCompatibleDC(screenDc);
+        IntPtr hBitmap = NativeCapture.CreateCompatibleBitmap(screenDc, w, h);
+        IntPtr old = NativeCapture.SelectObject(memDc, hBitmap);
+        try
+        {
+            NativeCapture.BitBlt(memDc, 0, 0, w, h, screenDc, 0, 0, 0x00CC0020);
+            var src = System.Windows.Interop.Imaging.CreateBitmapSourceFromHBitmap(
+                hBitmap,
+                IntPtr.Zero,
+                Int32Rect.Empty,
+                BitmapSizeOptions.FromEmptyOptions());
+            src.Freeze();
+            return src;
+        }
+        finally
+        {
+            NativeCapture.SelectObject(memDc, old);
+            NativeCapture.DeleteObject(hBitmap);
+            NativeCapture.DeleteDC(memDc);
+            NativeCapture.ReleaseDC(IntPtr.Zero, screenDc);
+        }
+    }
+
+    private static class NativeCapture
+    {
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        public static extern IntPtr GetDC(IntPtr hWnd);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [System.Runtime.InteropServices.DllImport("gdi32.dll")]
+        public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+        [System.Runtime.InteropServices.DllImport("gdi32.dll")]
+        public static extern bool DeleteDC(IntPtr hdc);
+
+        [System.Runtime.InteropServices.DllImport("gdi32.dll")]
+        public static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int nWidth, int nHeight);
+
+        [System.Runtime.InteropServices.DllImport("gdi32.dll")]
+        public static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
+
+        [System.Runtime.InteropServices.DllImport("gdi32.dll")]
+        public static extern bool DeleteObject(IntPtr hObject);
+
+        [System.Runtime.InteropServices.DllImport("gdi32.dll")]
+        public static extern bool BitBlt(IntPtr hdcDest, int nXDest, int nYDest, int nWidth, int nHeight,
+            IntPtr hdcSrc, int nXSrc, int nYSrc, uint dwRop);
+    }
+
+    private async void OnImportPdfClick(object sender, RoutedEventArgs e)
+    {
+        SidebarPopup.IsOpen = false;
+        if (_store is null || _manifest is null) return;
+
+        var ofd = new OpenFileDialog
+        {
+            Title = "Chọn file PDF để thêm vào ghi chú",
+            Filter = "PDF Document (*.pdf)|*.pdf"
+        };
+        if (ofd.ShowDialog(this) != true)
+        {
+            FocusCanvasDelayed();
+            return;
+        }
+
+        try
+        {
+            FlushAllPagesFromEngine();
+
+            byte[] pdfBytes = await File.ReadAllBytesAsync(ofd.FileName);
+            string sha256 = await _store.StoreAssetAsync(pdfBytes, ".pdf");
+            string bundledPdfPath = _store.GetAssetPath(sha256, ".pdf");
+
+            var pageSizes = await _pdfService.LoadPdfPageSizesAsync(bundledPdfPath);
+            if (pageSizes.Count == 0)
+            {
+                MessageBox.Show(this, "File PDF không có trang nào.", "StitchInk v2", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            bool replaceEmptyNote = _pages.Count == 1 && _pages[0].Entities.Count == 0;
+            int firstInsertedIdx = replaceEmptyNote ? 0 : _pages.Count;
+
+            if (replaceEmptyNote)
+            {
+                _pages.Clear();
+                _manifest.PageOrder.Clear();
+                string pdfName = IOPath.GetFileNameWithoutExtension(ofd.FileName);
+                if (!string.IsNullOrWhiteSpace(pdfName))
+                    _manifest.Title = pdfName;
+            }
+
+            for (int p = 0; p < pageSizes.Count; p++)
+            {
+                var (wPx, hPx) = pageSizes[p];
+                var layerId = Guid.NewGuid();
+                var page = new PageModel
+                {
+                    Paper = new PaperConfig(
+                        Pattern: PaperPattern.Blank,
+                        BackgroundHex: "#FFFFFF",
+                        CustomWidthPx: wPx,
+                        CustomHeightPx: hPx)
+                };
+                page.Layers.Add(new LayerNode { Id = layerId, Name = "PDF & Ink", Order = 0 });
+                page.Entities.Add(new PdfPageEntity
+                {
+                    LayerId = layerId,
+                    ZIndex = 0,
+                    PdfAssetSha256 = sha256,
+                    PdfPageIndex = p,
+                    LocalRect = new RectF(0, 0, wPx, hPx)
+                });
+                _pages.Add(page);
+                _manifest.PageOrder.Add(page.Id);
+            }
+
+            _manifest.IsPdfBacked = true;
+            _currentPageIndex = firstInsertedIdx;
+
+            LoadAllPagesIntoEngine();
+            InkHost.ScrollToPage(firstInsertedIdx);
+            UpdateHeaderUi();
+            MarkDirty();
+            await EnsureVisiblePdfBackgroundsAsync(firstInsertedIdx);
+            await SaveCurrentNoteAsync();
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Không thể thêm PDF: {ex.Message}", "StitchInk v2", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        FocusCanvasDelayed();
+    }
+
+    private async void OnExportPdfClick(object sender, RoutedEventArgs e)
+    {
+        ActionsPopup.IsOpen = false;
+        if (_manifest is null || _store is null || _pages.Count == 0) return;
+        FlushAllPagesFromEngine();
+
+        var sfd = new SaveFileDialog
+        {
+            Title = "Xuất file PDF",
+            Filter = "PDF Document (*.pdf)|*.pdf",
+            FileName = $"{_manifest.Title}.pdf"
+        };
+        if (sfd.ShowDialog(this) != true)
+        {
+            FocusCanvasDelayed();
+            return;
+        }
+
+        try
+        {
+            var opts = new ExportOptions(ExportFormat.VectorPdf, IncludePaperBackground: true, AdaptBlackPaperToLight: false);
+            var store = _store;
+            await VectorPdfExporter.ExportVectorPdfAsync(
+                _pages,
+                sfd.FileName,
+                _manifest.Title,
+                opts,
+                async (page, ct) =>
+                {
+                    var pdfEntity = page.Entities.OfType<PdfPageEntity>().FirstOrDefault();
+                    if (pdfEntity is null || string.IsNullOrWhiteSpace(pdfEntity.PdfAssetSha256))
+                        return null;
+                    string pdfPath = store.GetAssetPath(pdfEntity.PdfAssetSha256, ".pdf");
+                    if (!File.Exists(pdfPath)) return null;
+                    var (lw, lh) = page.Paper.GetLogicalSize();
+                    return await _pdfService.RenderPageJpegAsync(pdfPath, pdfEntity.PdfPageIndex, lw, lh, ct);
+                });
+
+            MessageBox.Show(this, $"Đã xuất PDF thành công:\n{sfd.FileName}", "StitchInk v2", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Lỗi xuất PDF: {ex.Message}", "StitchInk v2", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        FocusCanvasDelayed();
+    }
+
+    private void OnTitlePreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key is Key.Enter or Key.Escape)
+        {
+            FocusCanvasDelayed();
+            e.Handled = true;
+        }
+    }
+
+    private async void OnTitleLostFocus(object sender, RoutedEventArgs e)
+    {
+        if (_manifest is null) return;
+        string trimmed = NoteTitleBox.Text.Trim();
+        if (!string.IsNullOrEmpty(trimmed) && trimmed != _manifest.Title)
+        {
+            _manifest.Title = trimmed;
+            UpdateHeaderUi();
+            MarkDirty();
+            await SaveCurrentNoteAsync();
+        }
+    }
+
+    private async void OnGalleryClick(object sender, RoutedEventArgs e)
+    {
+        SidebarPopup.IsOpen = false;
+        FlushAllPagesFromEngine();
+        await SaveCurrentNoteAsync();
+
+        string? preferredProject = _manifest is not null
+            ? SqliteCatalogDb.ParseFolderPath(_manifest.FolderPath).Project
+            : null;
+        EditorViewGrid.Visibility = Visibility.Collapsed;
+        BrowseScreen.Visibility = Visibility.Visible;
+        UiMotion.AnimateScreenEntrance(BrowseScreen);
+        BrowseScreen.RefreshWorkspace(preferredProject);
+    }
+
+    private void CloseBrowseScreen()
+    {
+        BrowseScreen.Visibility = Visibility.Collapsed;
+        EditorViewGrid.Visibility = Visibility.Visible;
+        FocusCanvasDelayed();
+    }
+
+    private async Task RenameNoteByIdAsync(Guid noteId, string newTitle)
+    {
+        if (_manifest is not null && _manifest.Id == noteId)
+        {
+            _manifest.Title = newTitle;
+            UpdateHeaderUi();
+            MarkDirty();
+            await SaveCurrentNoteAsync();
+            return;
+        }
+
+        string bundleDir = IOPath.Combine(_workspaceRoot, $"{noteId:N}.inknote");
+        if (!Directory.Exists(bundleDir)) return;
+        var store = new DocumentBundleStore(bundleDir);
+        var manifest = await store.LoadManifestAsync();
+        if (manifest is null) return;
+        manifest.Title = newTitle;
+        await store.SaveManifestAsync(manifest);
+        _catalogDb.UpsertNote(manifest, 4096);
+    }
+
+    private async void DeleteNoteById(Guid noteId)
+    {
+        _catalogDb.DeleteNote(noteId);
+        string bundleDir = IOPath.Combine(_workspaceRoot, $"{noteId:N}.inknote");
+        if (Directory.Exists(bundleDir))
+            Directory.Delete(bundleDir, recursive: true);
+
+        if (_manifest is not null && _manifest.Id == noteId)
+        {
+            _hasUnsavedChanges = false;
+            var remaining = _catalogDb.ListNotes();
+            if (remaining.Count > 0)
+            {
+                await OpenNoteByIdAsync(remaining[0].Id);
+            }
+            else
+            {
+                await CreateNewNoteAsync("Ghi chú mới");
+            }
+        }
+    }
+
+    private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (BrowseScreen.Visibility == Visibility.Visible)
+        {
+            if (e.Key == Key.Escape)
+            {
+                CloseBrowseScreen();
+                e.Handled = true;
+            }
+            return;
+        }
+        if (TextInputPopup.IsOpen || NoteTitleBox.IsKeyboardFocusWithin || RecognizePopup.IsOpen || RecognizedResultBox.IsKeyboardFocusWithin)
+        {
+            if (e.Key == Key.Escape && RecognizePopup.IsOpen)
+            {
+                RecognizePopup.IsOpen = false;
+                e.Handled = true;
+            }
+            return;
+        }
+        if (HandleCanvasShortcutKey(e.Key, Keyboard.Modifiers))
+        {
+            e.Handled = true;
+        }
+    }
+
+    private bool HandleCanvasShortcutKey(Key key, ModifierKeys modifiers)
+    {
+        if (TextInputPopup.IsOpen || RecognizePopup.IsOpen) return false;
+
+        if (modifiers == ModifierKeys.Control)
+        {
+            switch (key)
+            {
+                case Key.Z:
+                    InkHost.Undo();
+                    MarkDirty();
+                    RefreshUndoRedoButtons();
+                    return true;
+                case Key.Y:
+                    InkHost.Redo();
+                    MarkDirty();
+                    RefreshUndoRedoButtons();
+                    return true;
+                case Key.S:
+                    _hasUnsavedChanges = true;
+                    _ = SaveCurrentNoteAsync();
+                    return true;
+                case Key.D0:
+                case Key.NumPad0:
+                    InkHost.ResetCamera();
+                    return true;
+                case Key.C:
+                    if (_hasActiveSelection)
+                    {
+                        CopySelectionToClipboard();
+                        return true;
+                    }
+                    break;
+                case Key.X:
+                    if (_hasActiveSelection && CopySelectionToClipboard())
+                    {
+                        InkHost.DeleteSelection();
+                        MarkDirty();
+                        RefreshUndoRedoButtons();
+                        return true;
+                    }
+                    break;
+                case Key.V:
+                    if (!string.IsNullOrWhiteSpace(_selectionClipboardJson))
+                    {
+                        PasteSelectionFromClipboard();
+                        return true;
+                    }
+                    break;
+                case Key.D:
+                    if (_hasActiveSelection)
+                    {
+                        InkHost.CloneSelection(24f, 24f);
+                        MarkDirty();
+                        RefreshUndoRedoButtons();
+                        return true;
+                    }
+                    break;
+            }
+            return false;
+        }
+
+        if (modifiers != ModifierKeys.None) return false;
+
+        switch (key)
+        {
+            case Key.I:
+                SetActiveToolMode(V2ToolMode.Pen);
+                return true;
+            case Key.E:
+                SetActiveToolMode(_eraserWholeStroke ? V2ToolMode.EraserWhole : V2ToolMode.EraserPrecision);
+                return true;
+            case Key.S:
+                SetActiveToolMode(_selectLasso ? V2ToolMode.SelectLasso : V2ToolMode.SelectRect);
+                return true;
+            case Key.L:
+                SetActiveToolMode(V2ToolMode.Laserpoint);
+                return true;
+            case Key.Delete:
+            case Key.Back:
+                if (_hasActiveSelection || IsSelectMode(_activeTool))
+                {
+                    InkHost.DeleteSelection();
+                    MarkDirty();
+                    RefreshUndoRedoButtons();
+                    return true;
+                }
+                return false;
+            case Key.Escape:
+                if (_hasActiveSelection || IsSelectMode(_activeTool))
+                {
+                    InkHost.ClearSelection();
+                    return true;
+                }
+                if (_isFullScreen)
+                {
+                    ToggleFullScreen();
+                    return true;
+                }
+                return false;
+            case Key.F11:
+                ToggleFullScreen();
+                return true;
+        }
+        return false;
+    }
+
+    private void OnWindowClosing(object? sender, CancelEventArgs e)
+    {
+        _pdfLoadCts?.Cancel();
+        _pdfLoadCts?.Dispose();
+        _updateCts?.Cancel();
+        _updateCts?.Dispose();
+        _autoUpdater.Dispose();
+        _autoSaveTimer.Stop();
+        _thumbRefreshTimer.Stop();
+        if (_hasUnsavedChanges && _store is not null && _manifest is not null)
+        {
+            FlushAllPagesFromEngine();
+            _store.SaveManifestAsync(_manifest).GetAwaiter().GetResult();
+            foreach (var pg in _pages)
+                _store.SavePageAsync(pg).GetAwaiter().GetResult();
+            _catalogDb.UpsertNote(_manifest, 4096);
+        }
+        _pdfService.Dispose();
+        _catalogDb.Dispose();
+    }
+
+    private static Color ParseColorOrDefault(string hex, Color fallback)
+    {
+        try
+        {
+            return (Color)ColorConverter.ConvertFromString(hex);
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
+}

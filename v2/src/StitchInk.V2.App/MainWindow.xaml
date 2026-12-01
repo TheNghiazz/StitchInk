@@ -1,0 +1,782 @@
+<Window x:Class="StitchInk.V2.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:StitchInk.V2.App.Controls"
+        xmlns:views="clr-namespace:StitchInk.V2.App.Views"
+        Title="StitchInk v2"
+        Width="1380"
+        Height="860"
+        MinWidth="960"
+        MinHeight="600"
+        Background="#F0F0F0"
+        FontFamily="Segoe UI Variable Text, Segoe UI"
+        TextOptions.TextFormattingMode="Ideal"
+        TextOptions.TextRenderingMode="ClearType"
+        Activated="OnWindowActivated"
+        PreviewKeyDown="OnWindowPreviewKeyDown"
+        Closing="OnWindowClosing">
+    <Grid UseLayoutRounding="True" SnapsToDevicePixels="True">
+        <Grid x:Name="EditorViewGrid">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="56" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+        <!-- ROW 0: Scrble Ink Minimalist Single-Row White Top Toolbar (cross-fades with Selection Bar when items are selected) -->
+        <Border x:Name="NormalTopToolbarBorder" Grid.Row="0" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="0,0,0,1" Padding="12,0">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <!-- LEFT CLUSTER: Menu, Save, Undo, Redo, Pages Pane, Paper Settings -->
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="BtnSidebar" Style="{StaticResource TopIconBtn}" ToolTip="Menu chính" Click="OnToggleSidebarPopup">
+                        <Path Width="19" Height="19" Stretch="Uniform"
+                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              Data="{StaticResource IconMenu}" />
+                    </Button>
+
+                    <Button x:Name="BtnSave" Style="{StaticResource TopIconBtn}" ToolTip="Lưu ghi chú (Ctrl+S)" Click="OnSaveClick">
+                        <Path Width="18" Height="18" Stretch="Uniform"
+                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              Data="{StaticResource IconSave}" />
+                    </Button>
+
+                    <Button x:Name="UndoBtn" Style="{StaticResource TopIconBtn}" ToolTip="Hoàn tác (Ctrl+Z)" Click="OnUndoClick">
+                        <Path Width="18" Height="18" Stretch="Uniform"
+                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              Data="{StaticResource IconUndo}" />
+                    </Button>
+
+                    <Button x:Name="RedoBtn" Style="{StaticResource TopIconBtn}" ToolTip="Làm lại (Ctrl+Y)" Click="OnRedoClick">
+                        <Path Width="18" Height="18" Stretch="Uniform"
+                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              Data="{StaticResource IconRedo}" />
+                    </Button>
+
+                    <Button x:Name="BtnPagesPane" Style="{StaticResource TopIconBtn}" ToolTip="Ẩn / Hiện thanh danh sách trang" Click="OnTogglePagesPaneClick">
+                        <Path Width="19" Height="19" Stretch="Uniform"
+                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              Data="{StaticResource IconPagesPane}" />
+                    </Button>
+
+                    <Button x:Name="BtnPaperMenu" Style="{StaticResource TopIconBtn}" ToolTip="Kiểu giấy &amp; Trang hiện tại" Click="OnTogglePaperPopup">
+                        <Path Width="18" Height="19" Stretch="Uniform"
+                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              Data="{StaticResource IconPaper}" />
+                    </Button>
+                </StackPanel>
+
+                <!-- CENTER: Compact Editable Document Title + (Current/Total) -->
+                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <Border CornerRadius="6" Padding="4,1" Margin="0,0,2,0">
+                        <Border.Style>
+                            <Style TargetType="Border">
+                                <Setter Property="Background" Value="Transparent" />
+                                <Style.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter Property="Background" Value="#F1F5F9" />
+                                    </Trigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Border.Style>
+                        <TextBox x:Name="NoteTitleBox"
+                                 Text="Ghi chú mới"
+                                 MinWidth="90"
+                                 MaxWidth="280"
+                                 VerticalContentAlignment="Center"
+                                 HorizontalContentAlignment="Right"
+                                 Padding="6,3"
+                                 Background="Transparent"
+                                 Foreground="#0F172A"
+                                 BorderThickness="0"
+                                 FontSize="13.5"
+                                 FontWeight="SemiBold"
+                                 ToolTip="Nhấp để đổi tên ghi chú"
+                                 PreviewKeyDown="OnTitlePreviewKeyDown"
+                                 LostFocus="OnTitleLostFocus" />
+                    </Border>
+                    <TextBlock x:Name="PageCounterText"
+                               Text="(1/1)"
+                               Foreground="#64748B"
+                               FontSize="13"
+                               FontWeight="Medium"
+                               VerticalAlignment="Center"
+                               Margin="2,0,0,0" />
+                </StackPanel>
+
+                <!-- RIGHT CLUSTER: 9 Pen Presets + Ruler + Ink (I) + Shapes + Eraser (E) + Select (S) + Laserpoint (L) -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <StackPanel x:Name="PenPresetsPanel" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0" />
+
+                    <Border Width="1" Height="22" Background="#E2E8F0" Margin="4,0,8,0" />
+
+                    <Button x:Name="BtnRuler" Style="{StaticResource TopIconBtn}" ToolTip="Thước kẻ toàn trang" Click="OnToggleRulerClick">
+                        <Path Width="19" Height="19" Stretch="Uniform"
+                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              Data="{StaticResource IconRuler}" />
+                    </Button>
+
+                    <Button x:Name="BtnInk" Style="{StaticResource TopIconBtn}" ToolTip="Viết mực / Ink (I)" Click="OnSelectInkClick">
+                        <Path Width="19" Height="19" Stretch="Uniform"
+                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              Data="{StaticResource IconInk}" />
+                    </Button>
+
+                    <Button x:Name="BtnShapes" Style="{StaticResource TopIconBtn}" ToolTip="Chữ &amp; Hình vẽ (theo nét và màu bút hiện tại)" Click="OnToggleShapesPopup">
+                        <Path Width="19" Height="19" Stretch="Uniform"
+                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              Data="{StaticResource IconShapes}" />
+                    </Button>
+
+                    <Button x:Name="BtnEraser" Style="{StaticResource TopIconBtn}" ToolTip="Tẩy (E) — Nhấn lại khi đang chọn để đổi Tẩy cả nét / Tẩy đoạn" Click="OnEraserButtonClick">
+                        <Path Width="19" Height="19" Stretch="Uniform"
+                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              Data="{StaticResource IconEraser}" />
+                    </Button>
+
+                    <Button x:Name="BtnSelect" Style="{StaticResource TopIconBtn}" ToolTip="Chọn vùng (S) — Lasso / Hình chữ nhật (nhấn lại để đổi)" Click="OnSelectButtonClick">
+                        <Path Width="19" Height="19" Stretch="Uniform"
+                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              Data="{StaticResource IconSelect}" />
+                    </Button>
+
+                    <Button x:Name="BtnLaserpoint" Style="{StaticResource TopIconBtn}" ToolTip="Laserpoint / Viết nháp (L) — Tự xóa nét nháp khi đổi chế độ" Click="OnLaserpointClick">
+                        <Path Width="19" Height="19" Stretch="Uniform"
+                              Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              Data="{StaticResource IconLaser}" />
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- ROW 0 OVERLAY: Contextual Selection Bar (temporarily replaces top toolbar when selected) -->
+        <Border x:Name="SelectionTopToolbarBorder"
+                Grid.Row="0"
+                Visibility="Collapsed"
+                Background="#00529B"
+                Padding="14,0">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Button x:Name="BtnSelExitInk"
+                        Style="{StaticResource SelectionCircleInkBtn}"
+                        Margin="0,0,16,0"
+                        ToolTip="Thoát vùng chọn &amp; quay lại viết mực (Esc)"
+                        Click="OnSelectionDoneToInkClick">
+                    <Path Width="19" Height="19" Stretch="Uniform"
+                          Fill="#FFFFFF"
+                          Data="{StaticResource IconPenNib}" />
+                </Button>
+
+                <Button x:Name="BtnSelCut" Style="{StaticResource SelectionBarBtn}" ToolTip="Cắt (Ctrl+X)" Click="OnSelectionCutClick">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Path Width="16" Height="16" Stretch="Uniform" Margin="0,0,8,0"
+                              Fill="#FFFFFF" Data="{StaticResource IconCut}" />
+                        <TextBlock Text="Cut" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+
+                <Button x:Name="BtnSelCopy" Style="{StaticResource SelectionBarBtn}" ToolTip="Sao chép (Ctrl+C)" Click="OnSelectionCopyClick">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Path Width="16" Height="16" Stretch="Uniform" Margin="0,0,8,0"
+                              Fill="#FFFFFF" Data="{StaticResource IconCopy}" />
+                        <TextBlock Text="Copy" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+
+                <Button x:Name="BtnSelPaste" Style="{StaticResource SelectionBarBtn}" ToolTip="Dán (Ctrl+V)" Click="OnSelectionPasteClick">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Path Width="16" Height="16" Stretch="Uniform" Margin="0,0,8,0"
+                              Fill="#FFFFFF" Data="{StaticResource IconPaste}" />
+                        <TextBlock Text="Paste" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+
+                <Button x:Name="BtnSelClone" Style="{StaticResource SelectionBarBtn}" ToolTip="Nhân bản nhanh (Ctrl+D)" Click="OnSelectionCloneClick">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Path Width="16" Height="16" Stretch="Uniform" Margin="0,0,8,0"
+                              Fill="#FFFFFF" Data="{StaticResource IconClone}" />
+                        <TextBlock Text="Clone" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+
+                <Button x:Name="BtnSelDelete" Style="{StaticResource SelectionBarBtn}" ToolTip="Xóa vùng đã chọn (Del)" Click="OnDeleteSelectionClick">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Path Width="16" Height="16" Stretch="Uniform" Margin="0,0,8,0"
+                              Fill="#FFFFFF" Data="{StaticResource IconTrash}" />
+                        <TextBlock Text="Delete" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+
+                <Button x:Name="BtnSelRecognize" Style="{StaticResource SelectionBarBtn}" ToolTip="Nhận dạng chữ viết tay sang văn bản" Click="OnSelectionRecognizeClick">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Path Width="18" Height="16" Stretch="Uniform" Margin="0,0,8,0"
+                              Fill="#FFFFFF" Data="{StaticResource IconRecognize}" />
+                        <TextBlock Text="Recognize" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+            </StackPanel>
+        </Border>
+
+        <!-- ROW 1: Left Pages Strip + Clean Native Rust Direct2D Canvas -->
+        <Grid Grid.Row="1" Background="#F0F0F0">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+
+            <Border x:Name="PagesSidebarBorder"
+                    Grid.Column="0"
+                    Width="206"
+                    Background="#ECEEF2"
+                    BorderBrush="#D8DEE6"
+                    BorderThickness="0,0,1,0"
+                    ClipToBounds="True">
+                <ScrollViewer x:Name="PagesSidebarScroll" VerticalScrollBarVisibility="Auto">
+                    <StackPanel x:Name="PagesSidebarPanel" Margin="0,4" />
+                </ScrollViewer>
+            </Border>
+
+            <controls:InkCanvasHost x:Name="InkHost"
+                                    Grid.Column="1"
+                                    HorizontalAlignment="Stretch"
+                                    VerticalAlignment="Stretch" />
+        </Grid>
+        </Grid>
+
+        <!-- Dedicated Scrble Ink Browse Screen (Full-window Project & Folder Workspace) -->
+        <views:BrowseView x:Name="BrowseScreen" Visibility="Collapsed" />
+
+        <!-- ==================== FLOATING SIDEBAR & POPUPS ==================== -->
+
+        <!-- 1. Sidebar Drawer -->
+        <Popup x:Name="SidebarPopup" PlacementTarget="{Binding ElementName=BtnSidebar}" Placement="Bottom"
+               HorizontalOffset="-10" VerticalOffset="4"
+               AllowsTransparency="True" StaysOpen="False" controls:UiMotion.EnablePopupEntrance="True" Closed="OnPopupClosed">
+            <Border Style="{StaticResource PopupCardStyle}" Width="226" Padding="6,8">
+                <StackPanel>
+                    <Button Style="{StaticResource PopupMenuBtn}" Padding="12,10" Click="OnGalleryClick">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="16" Height="16" Stretch="Uniform" Fill="#334155" Margin="0,0,13,0" Data="{StaticResource IconBrowse}" />
+                            <TextBlock Text="Browse" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
+                    <Button Style="{StaticResource PopupMenuBtn}" Padding="12,10" Click="OnImportPdfClick">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="16" Height="16" Stretch="Uniform" Fill="#334155" Margin="0,0,13,0" Data="{StaticResource IconImportFile}" />
+                            <TextBlock Text="Import File" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
+                    <Button Style="{StaticResource PopupMenuBtn}" Padding="12,10" Click="OnInsertImageClick">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="16" Height="16" Stretch="Uniform" Fill="#334155" Margin="0,0,13,0" Data="{StaticResource IconInsertImage}" />
+                            <TextBlock Text="Insert Image" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
+                    <Button Style="{StaticResource PopupMenuBtn}" Padding="12,10" Click="OnCapturePhotoClick">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="16" Height="16" Stretch="Uniform" Fill="#334155" Margin="0,0,13,0" Data="{StaticResource IconCapturePhoto}" />
+                            <TextBlock Text="Capture Photo" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
+                    <Button x:Name="BtnSidebarActions" Style="{StaticResource PopupMenuBtn}" Padding="12,10" Click="OnToggleActionsPopup">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="16" Height="16" Stretch="Uniform" Fill="#334155" Margin="0,0,13,0" Data="{StaticResource IconActions}" />
+                            <TextBlock Text="Actions" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
+                    <Border Height="1" Background="#E5E7EB" Margin="8,6" />
+
+                    <Button Style="{StaticResource PopupMenuBtn}" Padding="12,10" Click="OnToggleFullScreenClick">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="16" Height="16" Stretch="Uniform" Fill="#334155" Margin="0,0,13,0" Data="{StaticResource IconFullScreen}" />
+                            <TextBlock Text="Full Screen" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
+                    <Button Style="{StaticResource PopupMenuBtn}" Padding="12,10" Click="OnSidebarSettingsClick">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="16" Height="16" Stretch="Uniform" Fill="#334155" Margin="0,0,13,0" Data="{StaticResource IconSettings}" />
+                            <TextBlock Text="Settings" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
+                    <Button Style="{StaticResource PopupMenuBtn}" Padding="12,10" Click="OnCheckUpdatesClick">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="16" Height="16" Stretch="Uniform" Fill="#334155" Margin="0,0,13,0" Data="{StaticResource IconImportFile}" />
+                            <TextBlock Text="Check for Updates" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+
+                    <Button Style="{StaticResource PopupMenuBtn}" Padding="12,10" Click="OnHelpClick">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="16" Height="16" Stretch="Uniform" Fill="#334155" Margin="0,0,13,0" Data="{StaticResource IconHelp}" />
+                            <TextBlock Text="Help" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+            </Border>
+        </Popup>
+
+        <!-- 2. Actions Popup (Export PDF, Jump Page, New Note, Clear Page — 100% Flaticon vector icons) -->
+        <Popup x:Name="ActionsPopup" PlacementTarget="{Binding ElementName=BtnSidebar}" Placement="Bottom"
+               HorizontalOffset="12" VerticalOffset="4"
+               AllowsTransparency="True" StaysOpen="False" controls:UiMotion.EnablePopupEntrance="True" Closed="OnPopupClosed">
+            <Border Style="{StaticResource PopupCardStyle}" Width="232">
+                <StackPanel>
+                    <TextBlock Text="Thao tác" FontSize="11.5" FontWeight="SemiBold" Foreground="#64748B" Margin="8,2,8,6" />
+                    <Button Style="{StaticResource PopupMenuBtn}" Click="OnExportPdfClick">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="15" Height="15" Stretch="Uniform" Fill="#334155" Margin="0,0,11,0" Data="{StaticResource IconExportPdf}" />
+                            <TextBlock Text="Xuất ra file PDF..." VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Button Style="{StaticResource PopupMenuBtn}" Click="OnNewNoteClick">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="15" Height="15" Stretch="Uniform" Fill="#334155" Margin="0,0,11,0" Data="{StaticResource IconNewNote}" />
+                            <TextBlock Text="Tạo ghi chú mới" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Button Style="{StaticResource PopupMenuBtn}" Click="OnTogglePageJumpPopup">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="15" Height="15" Stretch="Uniform" Fill="#334155" Margin="0,0,11,0" Data="{StaticResource IconJumpPage}" />
+                            <TextBlock Text="Đi tới trang..." VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Border Height="1" Background="#E5E7EB" Margin="6,6" />
+                    <Button Style="{StaticResource PopupMenuBtn}" Foreground="#DC2626" Click="OnClearPageClick">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="15" Height="15" Stretch="Uniform" Fill="#DC2626" Margin="0,0,11,0" Data="{StaticResource IconTrash}" />
+                            <TextBlock Text="Xóa nét trang hiện tại" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+            </Border>
+        </Popup>
+
+        <!-- 3. Page Jump Popup -->
+        <Popup x:Name="PageJumpPopup" PlacementTarget="{Binding ElementName=BtnSidebar}" Placement="Bottom"
+               AllowsTransparency="True" StaysOpen="False" controls:UiMotion.EnablePopupEntrance="True" Closed="OnPopupClosed">
+            <Border Style="{StaticResource PopupCardStyle}" MinWidth="192" MaxHeight="380">
+                <StackPanel>
+                    <TextBlock Text="Đi tới trang" FontSize="11.5" FontWeight="SemiBold" Foreground="#64748B" Margin="6,2,6,6" />
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="320">
+                        <StackPanel x:Name="PageJumpListPanel" />
+                    </ScrollViewer>
+                </StackPanel>
+            </Border>
+        </Popup>
+
+        <!-- 4. Paper & Pages Settings Popup -->
+        <Popup x:Name="PaperPopup" PlacementTarget="{Binding ElementName=BtnPaperMenu}" Placement="Bottom"
+               AllowsTransparency="True" StaysOpen="False" controls:UiMotion.EnablePopupEntrance="True" Closed="OnPopupClosed">
+            <Border Style="{StaticResource PopupCardStyle}" Background="#F9FAFB" Width="920" MaxWidth="1140" Padding="18,14,18,14">
+                <StackPanel>
+                    <TextBlock Text="PAPER" FontSize="11.5" FontWeight="SemiBold" Foreground="#475569" Margin="0,0,0,10" />
+
+                    <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled" Padding="0,0,0,8">
+                        <StackPanel x:Name="PaperTilesPanel" Orientation="Horizontal" />
+                    </ScrollViewer>
+
+                    <Border Height="1" Background="#E2E8F0" Margin="0,8,0,12" />
+
+                    <!-- Inline Background Color Swatches (toggled smoothly by Background Color button) -->
+                    <Border x:Name="PaperBgColorsBar" Visibility="Collapsed" Background="#FFFFFF" BorderBrush="#E2E8F0"
+                            BorderThickness="1" CornerRadius="8" Padding="12,8" Margin="0,0,0,10">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <TextBlock Text="Màu giấy:" FontSize="12" FontWeight="Medium" Foreground="#475569" VerticalAlignment="Center" Margin="0,0,10,0" />
+                            <StackPanel x:Name="PaperBgColorsPanel" Orientation="Horizontal" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Bottom Row: Portrait/Landscape | Background Color | Hide Border Lines || Pages Pane On/Off | 100% | Clear -->
+                    <DockPanel LastChildFill="False">
+                        <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="BtnPortrait" Style="{StaticResource StudioToolBtn}" Padding="10,6" Click="OnPortraitClick">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Width="13" Height="15" Stretch="Uniform"
+                                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          Margin="0,0,7,0" Data="{StaticResource IconPortrait}" />
+                                    <TextBlock Text="Portrait" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+
+                            <Button x:Name="BtnLandscape" Style="{StaticResource StudioToolBtn}" Padding="10,6" Click="OnLandscapeClick">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Width="15" Height="13" Stretch="Uniform"
+                                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          Margin="0,0,7,0" Data="{StaticResource IconLandscape}" />
+                                    <TextBlock Text="Landscape" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+
+                            <Border Width="1" Height="20" Background="#CBD5E1" Margin="8,0" />
+
+                            <Button x:Name="BtnPaperBgColor" Style="{StaticResource StudioToolBtn}" Padding="10,6" Click="OnToggleBgColorStrip">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Width="15" Height="15" Stretch="Uniform"
+                                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          Margin="0,0,7,0" Data="{StaticResource IconPalette}" />
+                                    <TextBlock Text="Background Color" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+
+                            <Border Width="1" Height="20" Background="#CBD5E1" Margin="8,0" />
+
+                            <CheckBox x:Name="HideBorderLinesCheck" Style="{StaticResource StudioToggleCheck}" Content="Hide Border Lines"
+                                      Focusable="False" Checked="OnHideBorderLinesChanged" Unchecked="OnHideBorderLinesChanged" />
+                        </StackPanel>
+
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="BtnPagesPaneOn" Style="{StaticResource StudioToolBtn}" Padding="10,6" Click="OnPagesPaneOnClick">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Width="14" Height="14" Stretch="Uniform"
+                                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          Margin="0,0,6,0" Data="{StaticResource IconPagesPane}" />
+                                    <TextBlock Text="Pages Pane On" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                            <Button x:Name="BtnPagesPaneOff" Style="{StaticResource StudioToolBtn}" Padding="10,6" Click="OnPagesPaneOffClick">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Width="14" Height="14" Stretch="Uniform"
+                                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          Margin="0,0,6,0" Data="{StaticResource IconPaneOff}" />
+                                    <TextBlock Text="Pages Pane Off" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                            <Border Width="1" Height="20" Background="#CBD5E1" Margin="6,0" />
+                            <Button Style="{StaticResource StudioToolBtn}" Padding="9,6" ToolTip="Đặt lại tỷ lệ 100% (Ctrl+0)" Click="OnResetZoomClick">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Width="13" Height="13" Stretch="Uniform"
+                                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          Margin="0,0,5,0" Data="{StaticResource IconResetZoom}" />
+                                    <TextBlock Text="100%" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                            <Button Style="{StaticResource StudioToolBtn}" Padding="9,6" Foreground="#DC2626" ToolTip="Xóa toàn bộ nét trang hiện tại" Click="OnClearPageClick">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Width="13" Height="13" Stretch="Uniform" Fill="#DC2626" Margin="0,0,5,0" Data="{StaticResource IconTrash}" />
+                                    <TextBlock Text="Xóa nét" VerticalAlignment="Center" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </DockPanel>
+                </StackPanel>
+            </Border>
+        </Popup>
+
+        <!-- 5. Pen Customization Popup (Scrble Ink Large Layout + Retains 5 Custom Nibs + Animated S-Curve Preview + Single Unified Slider) -->
+        <Popup x:Name="PenPopup" Placement="Bottom" AllowsTransparency="True" StaysOpen="False" controls:UiMotion.EnablePopupEntrance="True" Closed="OnPopupClosed">
+            <Border Style="{StaticResource PopupCardStyle}" Background="#F6F7F9" Width="346" Padding="18,16">
+                <StackPanel>
+                    <TextBlock Text="Pen" FontSize="15" FontWeight="Normal" Foreground="#1F2937" Margin="2,0,0,10" />
+
+                    <UniformGrid Columns="5" HorizontalAlignment="Stretch" Margin="0,0,0,4">
+                        <Button x:Name="BtnNibBallpoint" Style="{StaticResource PenNibGridBtn}" Tag="Ballpoint" ToolTip="Bút bi" Click="OnSelectPenNib">
+                            <Path Width="22" Height="22" Stretch="Uniform"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  StrokeThickness="1.75" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                  Data="M4,2 L4,7 L16,7 L16,2 M5,7 L8.2,14 L11.8,14 L15,7 M8.6,14 L8.6,16.6 A1.4,1.4 0 0 0 11.4,16.6 L11.4,14" />
+                        </Button>
+                        <Button x:Name="BtnNibPencil" Style="{StaticResource PenNibGridBtn}" Tag="Pencil" ToolTip="Bút chì" Click="OnSelectPenNib">
+                            <Path Width="22" Height="22" Stretch="Uniform"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  StrokeThickness="1.75" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                  Data="M4,2 L4,7 L10,18 L16,7 L16,2 M4,6.2 Q6,4.5 8,6.2 T12,6.2 T16,6.2 M7.5,13.2 L12.5,13.2" />
+                        </Button>
+                        <Button x:Name="BtnNibCalligraphy" Style="{StaticResource PenNibGridBtn}" Tag="Calligraphy" ToolTip="Bút mực / Calligraphy" Click="OnSelectPenNib">
+                            <Path Width="22" Height="22" Stretch="Uniform"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  StrokeThickness="1.75" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                  Data="M6,2 L6,5.5 L14,5.5 L14,2 M6.5,5.5 L5.2,10.5 L10,18 L14.8,10.5 L13.5,5.5 M10,18 L10,11.5 M10,9.2 A1,1 0 1 1 9.99,9.2 Z" />
+                        </Button>
+                        <Button x:Name="BtnNibHlRound" Style="{StaticResource PenNibGridBtn}" Tag="HighlighterRound" ToolTip="Highlighter đầu tròn" Click="OnSelectPenNib">
+                            <Path Width="22" Height="22" Stretch="Uniform"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  StrokeThickness="1.75" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                  Data="M4,2 L4,7 L16,7 L16,2 M5,7 L7.2,13.5 L12.8,13.5 L15,7 M7.2,13.5 L7.2,15.0 A2.8,2.8 0 0 0 12.8,15.0 L12.8,13.5" />
+                        </Button>
+                        <Button x:Name="BtnNibHlChisel" Style="{StaticResource PenNibGridBtn}" Tag="HighlighterChisel" ToolTip="Highlighter đầu vát" Click="OnSelectPenNib">
+                            <Path Width="22" Height="22" Stretch="Uniform"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  StrokeThickness="1.75" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                  Data="M4,2 L4,6.5 L16,6.5 L16,2 M4.5,6.5 Q6,8 6,10.5 L14,10.5 Q14,8 15.5,6.5 M7.5,10.5 L7.5,17.5 L12.5,14.8 L12.5,10.5" />
+                        </Button>
+                    </UniformGrid>
+
+                    <TextBlock Text="Color" FontSize="15" FontWeight="Normal" Foreground="#1F2937" Margin="2,12,0,8" />
+
+                    <UniformGrid x:Name="ColorSwatchesPanel" Columns="6" Rows="5" HorizontalAlignment="Stretch" />
+
+                    <!-- Expandable Rainbow Custom Color Strip (toggled by Rainbow swatch #30) -->
+                    <Border x:Name="CustomColorBar" Visibility="Collapsed" Background="#FFFFFF" BorderBrush="#E2E8F0"
+                            BorderThickness="1" CornerRadius="8" Padding="10,8" Margin="0,10,0,0">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="Tùy chỉnh" FontSize="11.5" FontWeight="Medium" Foreground="#475569" VerticalAlignment="Center" Margin="0,0,8,0" />
+                            <Border Grid.Column="1" Height="10" CornerRadius="5" VerticalAlignment="Center" Margin="0,0,8,0">
+                                <Border.Background>
+                                    <LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5">
+                                        <GradientStop Color="#FF0000" Offset="0.00" />
+                                        <GradientStop Color="#FFFF00" Offset="0.17" />
+                                        <GradientStop Color="#00FF00" Offset="0.33" />
+                                        <GradientStop Color="#00FFFF" Offset="0.50" />
+                                        <GradientStop Color="#0000FF" Offset="0.67" />
+                                        <GradientStop Color="#FF00FF" Offset="0.83" />
+                                        <GradientStop Color="#FF0000" Offset="1.00" />
+                                    </LinearGradientBrush>
+                                </Border.Background>
+                            </Border>
+                            <Slider x:Name="CustomHueSlider" Grid.Column="1" Minimum="0" Maximum="360" Value="210" Focusable="False" VerticalAlignment="Center" Margin="0,0,8,0" ValueChanged="OnCustomHueChanged" />
+                            <TextBlock x:Name="CustomHexText" Grid.Column="2" Text="#007BFF" FontFamily="Consolas" FontSize="11" Foreground="#0F172A" VerticalAlignment="Center" />
+                        </Grid>
+                    </Border>
+
+                    <!-- Size + Opacity Unified Header & Animated Live Wave Preview -->
+                    <DockPanel Margin="2,14,2,2" LastChildFill="False">
+                        <TextBlock DockPanel.Dock="Left" Text="Size" FontSize="15" FontWeight="Normal" Foreground="#1F2937" VerticalAlignment="Center" />
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Button x:Name="BtnPenModeWidth" Style="{StaticResource StudioToolBtn}" Padding="8,3" Margin="0"
+                                    ToolTip="Điều chỉnh cỡ nét bằng thanh trượt bên dưới" Click="OnSelectWidthSliderMode">
+                                <TextBlock x:Name="WidthBadgeText" Text="0.9mm" FontSize="11.5" FontWeight="SemiBold" />
+                            </Button>
+                            <TextBlock Text="·" Foreground="#94A3B8" VerticalAlignment="Center" Margin="4,0" />
+                            <Button x:Name="BtnPenModeOpacity" Style="{StaticResource StudioToolBtn}" Padding="8,3" Margin="0"
+                                    ToolTip="Bấm để chuyển thanh trượt sang chỉnh độ mờ (Opacity)" Click="OnSelectOpacitySliderMode">
+                                <TextBlock x:Name="OpacityBadgeText" Text="100%" FontSize="11.5" FontWeight="SemiBold" />
+                            </Button>
+                        </StackPanel>
+                    </DockPanel>
+
+                    <Border x:Name="StrokePreviewHost" Height="64" CornerRadius="8" Margin="0,2,0,4" ClipToBounds="True">
+                        <Border.Background>
+                            <SolidColorBrush Color="#00FFFFFF" />
+                        </Border.Background>
+                        <Path x:Name="PenStrokePreviewPath"
+                              Data="M 10,38 C 72,2 130,12 194,38 C 242,58 276,48 302,30"
+                              VerticalAlignment="Center"
+                              HorizontalAlignment="Center"
+                              StrokeThickness="3.0"
+                              StrokeStartLineCap="Round"
+                              StrokeEndLineCap="Round"
+                              StrokeLineJoin="Round">
+                            <Path.Stroke>
+                                <SolidColorBrush Color="#000000" />
+                            </Path.Stroke>
+                        </Path>
+                    </Border>
+
+                    <Slider x:Name="PenUnifiedSlider"
+                            Style="{StaticResource ScrbleSizeSlider}"
+                            Minimum="0.3"
+                            Maximum="12.0"
+                            Value="0.9"
+                            Margin="2,0,2,2"
+                            Focusable="False"
+                            ValueChanged="OnUnifiedPenSliderChanged" />
+                </StackPanel>
+            </Border>
+        </Popup>
+
+        <!-- 6. 5x7 Text & Shapes Grid Popup (35 items) -->
+        <Popup x:Name="ShapesPopup" PlacementTarget="{Binding ElementName=BtnShapes}" Placement="Bottom"
+               AllowsTransparency="True" StaysOpen="False" controls:UiMotion.EnablePopupEntrance="True" Closed="OnPopupClosed">
+            <Border Style="{StaticResource PopupCardStyle}" Padding="10">
+                <UniformGrid x:Name="ShapesGridPanel" Rows="5" Columns="7" />
+            </Border>
+        </Popup>
+
+        <!-- 7. Eraser Settings Popup -->
+        <Popup x:Name="EraserPopup" PlacementTarget="{Binding ElementName=BtnEraser}" Placement="Bottom"
+               AllowsTransparency="True" StaysOpen="False" controls:UiMotion.EnablePopupEntrance="True" Closed="OnPopupClosed">
+            <Border Style="{StaticResource PopupCardStyle}" Width="248" Padding="11">
+                <StackPanel>
+                    <TextBlock Text="Chế độ tẩy (E)" FontSize="11.5" FontWeight="SemiBold" Foreground="#64748B" Margin="6,2,6,6" />
+                    <Button x:Name="BtnEraserStrokeMode" Style="{StaticResource PopupMenuBtn}" Click="OnSelectEraserStrokeMode">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="15" Height="15" Stretch="Uniform"
+                                  Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  Margin="0,0,10,0" Data="{StaticResource IconEraser}" />
+                            <TextBlock Text="Tẩy cả nét (Stroke)" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="BtnEraserSegmentMode" Style="{StaticResource PopupMenuBtn}" Click="OnSelectEraserSegmentMode">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="15" Height="15" Stretch="Uniform"
+                                  Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  Margin="0,0,10,0" Data="{StaticResource IconCut}" />
+                            <TextBlock Text="Tẩy theo đoạn (Segment)" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Border Height="1" Background="#E5E7EB" Margin="6,8" />
+                    <Grid Margin="6,2,6,4">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="58" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="34" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="Kích cỡ" FontSize="11.5" Foreground="#475569" VerticalAlignment="Center" />
+                        <Slider x:Name="EraserRadiusSlider" Grid.Column="1" Minimum="6" Maximum="48" Value="14" Focusable="False" VerticalAlignment="Center" ValueChanged="OnEraserRadiusChanged" />
+                        <TextBlock x:Name="EraserRadiusText" Grid.Column="2" Text="14" FontSize="11.5" FontWeight="SemiBold" Foreground="#0F172A" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </Grid>
+                    <TextBlock Text="Đầu tẩy/nút trên bút tự nhận tức thì không cần nhấc bút."
+                               FontSize="10.5" Foreground="#64748B" TextWrapping="Wrap" Margin="6,4,6,2" />
+                </StackPanel>
+            </Border>
+        </Popup>
+
+        <!-- 8. Select Mode Popup (Lasso & Rectangular — 100% Flaticon vector icons) -->
+        <Popup x:Name="SelectPopup" PlacementTarget="{Binding ElementName=BtnSelect}" Placement="Bottom"
+               AllowsTransparency="True" StaysOpen="False" controls:UiMotion.EnablePopupEntrance="True" Closed="OnPopupClosed">
+            <Border Style="{StaticResource PopupCardStyle}" Width="240">
+                <StackPanel>
+                    <TextBlock Text="Chế độ chọn (S)" FontSize="11.5" FontWeight="SemiBold" Foreground="#64748B" Margin="8,2,8,6" />
+                    <Button x:Name="BtnSelectLassoMode" Style="{StaticResource PopupMenuBtn}" Click="OnSelectLassoMode">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="15" Height="15" Stretch="Uniform"
+                                  Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  Margin="0,0,10,0" Data="{StaticResource IconLasso}" />
+                            <TextBlock Text="Khoanh tự do (Lasso)" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="BtnSelectRectMode" Style="{StaticResource PopupMenuBtn}" Click="OnSelectRectMode">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="15" Height="15" Stretch="Uniform"
+                                  Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  Margin="0,0,10,0" Data="{StaticResource IconSelect}" />
+                            <TextBlock Text="Khung chữ nhật (Rect)" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Border Height="1" Background="#E5E7EB" Margin="6,8" />
+                    <Button Style="{StaticResource PopupMenuBtn}" Foreground="#DC2626" Click="OnDeleteSelectionClick">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="14" Height="14" Stretch="Uniform" Fill="#DC2626" Margin="0,0,11,0" Data="{StaticResource IconTrash}" />
+                            <TextBlock Text="Xóa vùng đã chọn (Del)" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Button Style="{StaticResource PopupMenuBtn}" Click="OnClearSelectionClick">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="13" Height="13" Stretch="Uniform" Fill="#475569" Margin="0,0,12,0" Data="{StaticResource IconClose}" />
+                            <TextBlock Text="Bỏ chọn (Esc)" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+            </Border>
+        </Popup>
+
+        <!-- 9. Floating Inline Text Input Popup -->
+        <Popup x:Name="TextInputPopup" PlacementTarget="{Binding ElementName=InkHost}" Placement="Relative"
+               AllowsTransparency="True" StaysOpen="False" controls:UiMotion.EnablePopupEntrance="True" Closed="OnPopupClosed">
+            <Border Style="{StaticResource PopupCardStyle}" Padding="10" Width="288">
+                <StackPanel>
+                    <TextBox x:Name="InlineTextBox"
+                             FontSize="15"
+                             Foreground="#0F172A"
+                             BorderBrush="#CBD5E1"
+                             BorderThickness="1"
+                             Padding="8,6"
+                             AcceptsReturn="False"
+                             KeyDown="OnInlineTextKeyDown" />
+                    <DockPanel Margin="0,8,0,0" LastChildFill="False">
+                        <TextBlock DockPanel.Dock="Left" Text="Enter để chèn • Esc hủy" FontSize="10.5" Foreground="#64748B" VerticalAlignment="Center" />
+                        <Button DockPanel.Dock="Right" Style="{StaticResource PrimaryAccentBtn}" Content="Chèn" Padding="12,5" Click="OnCommitInlineTextClick" />
+                    </DockPanel>
+                </StackPanel>
+            </Border>
+        </Popup>
+
+        <!-- 10. Handwriting Recognize Result Popup -->
+        <Popup x:Name="RecognizePopup" PlacementTarget="{Binding ElementName=BtnSelRecognize}" Placement="Bottom"
+               AllowsTransparency="True" StaysOpen="False" controls:UiMotion.EnablePopupEntrance="True" Closed="OnPopupClosed">
+            <Border Style="{StaticResource PopupCardStyle}" Width="346" Padding="12">
+                <StackPanel>
+                    <DockPanel Margin="0,0,0,8">
+                        <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Path Width="15" Height="14" Stretch="Uniform" Fill="#0B5CAD" Margin="0,0,7,0" Data="{StaticResource IconRecognize}" />
+                            <TextBlock Text="Nhận dạng chữ viết tay" FontSize="12.5" FontWeight="SemiBold" Foreground="#0F172A" />
+                        </StackPanel>
+                        <TextBlock x:Name="RecognizeStatusText" DockPanel.Dock="Right" Text="" FontSize="11" Foreground="#64748B" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </DockPanel>
+                    <TextBox x:Name="RecognizedResultBox"
+                             MinHeight="72"
+                             MaxHeight="160"
+                             TextWrapping="Wrap"
+                             AcceptsReturn="True"
+                             FontSize="14.5"
+                             Foreground="#0F172A"
+                             BorderBrush="#CBD5E1"
+                             BorderThickness="1"
+                             Padding="8,6" />
+                    <WrapPanel x:Name="RecognizeCandidatesPanel" Margin="0,6,0,0" />
+                    <DockPanel Margin="0,10,0,0" LastChildFill="False">
+                        <Button DockPanel.Dock="Left" Style="{StaticResource StudioToolBtn}" Padding="10,6" Click="OnCopyRecognizedTextClick">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Width="13" Height="13" Stretch="Uniform" Fill="#334155" Margin="0,0,6,0" Data="{StaticResource IconCopy}" />
+                                <TextBlock Text="Sao chép" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                        <Button DockPanel.Dock="Right" Style="{StaticResource PrimaryAccentBtn}" Padding="12,6" Content="Thay nét bằng chữ" Click="OnReplaceInkWithRecognizedTextClick" />
+                    </DockPanel>
+                </StackPanel>
+            </Border>
+        </Popup>
+
+        <!-- 11. Auto-Update Notification & 1-Click Downloader Popup -->
+        <Popup x:Name="UpdatePopup"
+               PlacementTarget="{Binding ElementName=NormalTopToolbarBorder}"
+               Placement="Bottom"
+               HorizontalOffset="16"
+               VerticalOffset="6"
+               AllowsTransparency="True"
+               StaysOpen="True"
+               controls:UiMotion.EnablePopupEntrance="True">
+            <Border Style="{StaticResource PopupCardStyle}" Width="358" Padding="14">
+                <StackPanel>
+                    <DockPanel Margin="0,0,0,8">
+                        <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Path Width="16" Height="16" Stretch="Uniform" Fill="#0B5CAD" Margin="0,0,8,0" Data="{StaticResource IconImportFile}" />
+                            <TextBlock Text="Có bản cập nhật mới" FontSize="13.5" FontWeight="SemiBold" Foreground="#0F172A" VerticalAlignment="Center" />
+                        </StackPanel>
+                        <Border DockPanel.Dock="Right" Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1" CornerRadius="10" Padding="8,2" VerticalAlignment="Center">
+                            <TextBlock x:Name="UpdateVersionBadge" Text="v2.0.1" FontSize="11" FontWeight="SemiBold" Foreground="#0B5CAD" />
+                        </Border>
+                    </DockPanel>
+
+                    <ScrollViewer MaxHeight="110" VerticalScrollBarVisibility="Auto" Margin="0,0,0,10">
+                        <TextBlock x:Name="UpdateNotesText"
+                                   Text="Cải tiến hiệu năng và sửa lỗi."
+                                   FontSize="12"
+                                   Foreground="#475569"
+                                   TextWrapping="Wrap" />
+                    </ScrollViewer>
+
+                    <StackPanel x:Name="UpdateProgressPanel" Visibility="Collapsed" Margin="0,0,0,10">
+                        <DockPanel Margin="0,0,0,4">
+                            <TextBlock x:Name="UpdateProgressStatus" DockPanel.Dock="Left" Text="Đang tải bản cập nhật..." FontSize="11.5" Foreground="#334155" />
+                            <TextBlock x:Name="UpdateProgressPct" DockPanel.Dock="Right" Text="0%" FontSize="11.5" FontWeight="SemiBold" Foreground="#0B5CAD" HorizontalAlignment="Right" />
+                        </DockPanel>
+                        <Border Height="6" CornerRadius="3" Background="#E2E8F0" ClipToBounds="True">
+                            <Border x:Name="UpdateProgressFill" Height="6" CornerRadius="3" Background="#0B5CAD" HorizontalAlignment="Left" Width="0" />
+                        </Border>
+                    </StackPanel>
+
+                    <DockPanel LastChildFill="False">
+                        <Button x:Name="BtnUpdateLater" DockPanel.Dock="Left" Style="{StaticResource StudioToolBtn}" Padding="10,6" Content="Để sau" Click="OnDismissUpdateClick" />
+                        <Button x:Name="BtnUpdateNow" DockPanel.Dock="Right" Style="{StaticResource PrimaryAccentBtn}" Padding="14,6" Content="Cập nhật ngay" Click="OnInstallUpdateNowClick" />
+                    </DockPanel>
+                </StackPanel>
+            </Border>
+        </Popup>
+    </Grid>
+</Window>

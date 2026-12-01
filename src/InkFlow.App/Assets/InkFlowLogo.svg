@@ -1,0 +1,194 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Windows 11 Fluent 2 Squircle Backdrop -->
+    <linearGradient id="bgGrad" x1="14%" y1="6%" x2="86%" y2="94%">
+      <stop offset="0%" stop-color="#2266BE"/>
+      <stop offset="50%" stop-color="#0F3E80"/>
+      <stop offset="100%" stop-color="#071834"/>
+    </linearGradient>
+
+    <radialGradient id="topGlow" cx="30%" cy="16%" r="65%">
+      <stop offset="0%" stop-color="#7EE0FF" stop-opacity="0.34"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#071834" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="rimStroke" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#B8ECFF" stop-opacity="0.60"/>
+      <stop offset="45%" stop-color="#38BDF8" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+    </linearGradient>
+
+    <!-- Organic Blue & Lavender-Pink Palette -->
+    <linearGradient id="earOuterL" x1="15%" y1="10%" x2="85%" y2="90%">
+      <stop offset="0%" stop-color="#4A90DC"/>
+      <stop offset="100%" stop-color="#194B8E"/>
+    </linearGradient>
+    <linearGradient id="earOuterR" x1="85%" y1="10%" x2="15%" y2="90%">
+      <stop offset="0%" stop-color="#4A90DC"/>
+      <stop offset="100%" stop-color="#194B8E"/>
+    </linearGradient>
+    <linearGradient id="earInner" x1="20%" y1="10%" x2="80%" y2="90%">
+      <stop offset="0%" stop-color="#F0C2E8"/>
+      <stop offset="60%" stop-color="#D190C6"/>
+      <stop offset="100%" stop-color="#9A5B95"/>
+    </linearGradient>
+
+    <radialGradient id="headBlue" cx="44%" cy="30%" r="68%">
+      <stop offset="0%" stop-color="#60AEF5"/>
+      <stop offset="46%" stop-color="#2E74C6"/>
+      <stop offset="100%" stop-color="#153E78"/>
+    </radialGradient>
+
+    <linearGradient id="cyanPatch" x1="20%" y1="10%" x2="80%" y2="90%">
+      <stop offset="0%" stop-color="#C7F2FF"/>
+      <stop offset="100%" stop-color="#6DD6F7"/>
+    </linearGradient>
+
+    <!-- Sleek Silver-Cobalt Digital Stylus -->
+    <linearGradient id="stylusBody" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="45%" stop-color="#DCE8F8"/>
+      <stop offset="100%" stop-color="#9FBBE0"/>
+    </linearGradient>
+
+    <linearGradient id="stylusAccent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6BD5F5"/>
+      <stop offset="100%" stop-color="#1E5AA8"/>
+    </linearGradient>
+
+    <!-- Flowing Ink Ribbon -->
+    <linearGradient id="inkRibbon" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.85"/>
+      <stop offset="55%" stop-color="#8BE4FF"/>
+      <stop offset="100%" stop-color="#FDFCFA"/>
+    </linearGradient>
+
+    <filter id="softShadow" x="-18%" y="-18%" width="136%" height="136%">
+      <feDropShadow dx="0" dy="18" stdDeviation="20" flood-color="#030B1A" flood-opacity="0.50"/>
+    </filter>
+
+    <filter id="stylusShadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#040D1E" flood-opacity="0.52"/>
+    </filter>
+
+    <filter id="ribbonGlow" x="-20%" y="-40%" width="140%" height="180%">
+      <feDropShadow dx="0" dy="4" stdDeviation="12" flood-color="#38BDF8" flood-opacity="0.62"/>
+    </filter>
+  </defs>
+
+  <!-- Outer Rounded Squircle App Badge (Fluent 2) -->
+  <rect x="44" y="44" width="936" height="936" rx="224" ry="224" fill="url(#bgGrad)"/>
+  <rect x="44" y="44" width="936" height="936" rx="224" ry="224" fill="url(#topGlow)"/>
+  <rect x="48" y="48" width="928" height="928" rx="220" ry="220" fill="none" stroke="url(#rimStroke)" stroke-width="6"/>
+
+  <!-- Subtle Archival Paper Grid Hint -->
+  <g opacity="0.07" stroke="#E0F2FE" stroke-width="2">
+    <line x1="150" y1="240" x2="874" y2="240"/>
+    <line x1="150" y1="340" x2="874" y2="340"/>
+    <line x1="150" y1="440" x2="874" y2="440"/>
+    <line x1="150" y1="540" x2="874" y2="540"/>
+    <line x1="150" y1="640" x2="874" y2="640"/>
+    <line x1="150" y1="740" x2="874" y2="740"/>
+    <line x1="262" y1="150" x2="262" y2="874"/>
+    <line x1="362" y1="150" x2="362" y2="874"/>
+    <line x1="462" y1="150" x2="462" y2="874"/>
+    <line x1="562" y1="150" x2="562" y2="874"/>
+    <line x1="662" y1="150" x2="662" y2="874"/>
+    <line x1="762" y1="150" x2="762" y2="874"/>
+  </g>
+
+  <!-- MAIN CHARMING BLUE MASCOT HEAD EMBLEM -->
+  <g filter="url(#softShadow)">
+    <!-- Left Broad Curved Notched Ear -->
+    <path d="M 332 396
+             C 210 358, 128 242, 160 176
+             C 180 136, 250 162, 294 214
+             L 262 232 L 304 246
+             C 342 288, 368 332, 384 374 Z"
+          fill="url(#earOuterL)"/>
+    <path d="M 326 382
+             C 226 346, 162 252, 186 202
+             C 200 174, 248 194, 282 230
+             L 258 246 L 294 258
+             C 326 292, 350 330, 364 366 Z"
+          fill="url(#earInner)"/>
+
+    <!-- Right Broad Curved Notched Ear -->
+    <path d="M 692 396
+             C 814 358, 896 242, 864 176
+             C 844 136, 774 162, 730 214
+             L 762 232 L 720 246
+             C 682 288, 656 332, 640 374 Z"
+          fill="url(#earOuterR)"/>
+    <path d="M 698 382
+             C 798 346, 862 252, 838 202
+             C 824 174, 776 194, 742 230
+             L 766 246 L 730 258
+             C 698 292, 674 330, 660 366 Z"
+          fill="url(#earInner)"/>
+
+    <!-- Cute Wide Cheek Head Silhouette -->
+    <path d="M 512 236
+             C 640 236, 732 326, 736 446
+             C 740 554, 654 636, 512 636
+             C 370 636, 284 554, 288 446
+             C 292 326, 384 236, 512 236 Z"
+          fill="url(#headBlue)"/>
+
+    <!-- Playful Hair Tuft -->
+    <path d="M 480 244 C 488 208, 504 206, 510 232 C 520 202, 540 206, 536 240 Z"
+          fill="#529CE8"/>
+
+    <!-- Subtle Forehead Creases -->
+    <g stroke="#13386B" stroke-width="5" stroke-linecap="round" opacity="0.55" fill="none">
+      <path d="M 494 352 Q 512 344 530 352"/>
+      <path d="M 488 370 Q 512 360 536 370"/>
+    </g>
+
+    <!-- Expressive Sky-Cyan Eye Patches -->
+    <ellipse cx="408" cy="442" rx="74" ry="88" transform="rotate(-14 408 442)" fill="url(#cyanPatch)"/>
+    <ellipse cx="616" cy="442" rx="74" ry="88" transform="rotate(14 616 442)" fill="url(#cyanPatch)"/>
+
+    <!-- Big Expressive Glossy Navy Eyes -->
+    <ellipse cx="416" cy="446" rx="46" ry="58" transform="rotate(-8 416 446)" fill="#09192D"/>
+    <ellipse cx="608" cy="446" rx="46" ry="58" transform="rotate(8 608 446)" fill="#09192D"/>
+    <circle cx="398" cy="422" r="16" fill="#FFFFFF" opacity="0.96"/>
+    <circle cx="430" cy="466" r="7" fill="#93E5FF" opacity="0.80"/>
+    <circle cx="590" cy="422" r="16" fill="#FFFFFF" opacity="0.96"/>
+    <circle cx="622" cy="466" r="7" fill="#93E5FF" opacity="0.80"/>
+
+    <!-- Prominent Cute Rounded Deep Navy Nose -->
+    <ellipse cx="512" cy="482" rx="54" ry="38" fill="#0B2246"/>
+    <ellipse cx="498" cy="468" rx="20" ry="10" fill="#529CE8" opacity="0.52"/>
+
+    <!-- Joyful Smile -->
+    <path d="M 426 544 Q 512 602 598 544" fill="none" stroke="#09192D" stroke-width="12" stroke-linecap="round"/>
+  </g>
+
+  <!-- LUMINOUS FLOWING INK RIBBON DRAWN BY THE STYLUS -->
+  <g filter="url(#ribbonGlow)">
+    <path d="M 188 784
+             C 278 712, 392 842, 502 778
+             C 562 742, 608 730, 650 742"
+          fill="none" stroke="url(#inkRibbon)" stroke-width="28" stroke-linecap="round"/>
+    <path d="M 200 782
+             C 284 720, 392 834, 500 774
+             C 558 742, 602 732, 646 742"
+          fill="none" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round" opacity="0.80"/>
+  </g>
+
+  <!-- SLEEK DIGITAL STYLUS / FOUNTAIN PEN DRAWING AT TIP (652, 742) -->
+  <g filter="url(#stylusShadow)" transform="translate(652, 742) rotate(42)">
+    <!-- Tip touching the ink stroke at (0,0) -->
+    <path d="M 0 0 L -24 -56 L 24 -56 Z" fill="#0B2246"/>
+    <circle cx="0" cy="-2" r="8" fill="#FFFFFF"/>
+    <!-- Metallic Nib Collar -->
+    <rect x="-24" y="-76" width="48" height="22" rx="4" fill="url(#stylusAccent)"/>
+    <!-- Stylus Barrel extending cleanly up-right -->
+    <rect x="-26" y="-270" width="52" height="196" rx="18" fill="url(#stylusBody)" stroke="#1E5AA8" stroke-width="3"/>
+    <!-- Cobalt Grip Band & Side Button -->
+    <rect x="-26" y="-128" width="52" height="20" fill="#1E5AA8"/>
+    <rect x="-5" y="-216" width="10" height="44" rx="5" fill="#38BDF8"/>
+  </g>
+</svg>
