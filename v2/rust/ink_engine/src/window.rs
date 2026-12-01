@@ -566,6 +566,7 @@ impl InkEngineInstance {
             &self.camera,
             self.eraser_cursor_world,
             self.writing_area_mode,
+            false,
         )
     }
 

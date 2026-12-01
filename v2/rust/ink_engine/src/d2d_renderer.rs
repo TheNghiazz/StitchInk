@@ -1,5 +1,5 @@
 use crate::error::{EngineError, EngineResult};
-use crate::ink_brushes::{draw_stroke_d2d, ActiveWetInk, InkBrushCache};
+use crate::ink_brushes::{draw_prebuilt_ink_d2d, draw_stroke_d2d, ActiveWetInk, InkBrushCache};
 use crate::palm_camera::Camera2D;
 use crate::ruler::RulerState;
 use crate::scene::{DocumentScene, EnginePage, InkStroke};
@@ -7,18 +7,19 @@ use crate::shapes::{draw_shape_d2d, draw_text_d2d, EngineShape};
 use crate::types::{PaperConfig, PaperPattern};
 use std::collections::HashMap;
 use windows::core::Interface;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device2, ID2D1DeviceContext2, ID2D1Factory3,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
-    D2D1_DASH_STYLE_DASH, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE,
-    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device2, ID2D1DeviceContext2, ID2D1Factory3, ID2D1Ink,
+    ID2D1InkStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DASH, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
     D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, D2D1_UNIT_MODE_DIPS,
 };
 use windows::Win32::Graphics::Direct3D::{
@@ -50,6 +51,21 @@ mod windows_numerics_compat {
 
 const D2DERR_RECREATE_TARGET: i32 = -2_003_238_899; // 0x8899000C
 const MAX_CACHED_GPU_PAGES: usize = 6;
+
+pub fn compute_page_cache_scale(dpi: f32, zoom: f32, page_w: f32, page_h: f32) -> f32 {
+    const MAX_PAGE_TEX_DIM: f32 = 4096.0;
+    let raw_scale = (dpi / 96.0) * zoom.max(1.0);
+    let quantized_scale: f32 = if raw_scale <= 1.5 {
+        1.5
+    } else if raw_scale <= 2.25 {
+        2.0
+    } else {
+        3.0
+    };
+    let max_fit_scale =
+        (MAX_PAGE_TEX_DIM / page_w.max(1.0)).min(MAX_PAGE_TEX_DIM / page_h.max(1.0));
+    quantized_scale.min(max_fit_scale).max(1.0)
+}
 
 struct CachedPageGpu {
     dry_bitmap: ID2D1Bitmap1,
@@ -290,6 +306,13 @@ impl D2DRenderer {
         self.dpi
     }
 
+    pub fn is_frame_slot_ready(&self) -> bool {
+        if self.frame_latency_waitable.is_invalid() {
+            return true;
+        }
+        unsafe { WaitForSingleObjectEx(self.frame_latency_waitable, 0, false) == WAIT_OBJECT_0 }
+    }
+
     pub fn viewport_dip(&self) -> (f32, f32) {
         let scale = 96.0 / self.dpi;
         (
@@ -386,18 +409,12 @@ impl D2DRenderer {
         page: &EnginePage,
         zoom: f32,
     ) -> EngineResult<()> {
-        const MAX_PAGE_TEX_DIM: f32 = 8192.0;
-        let raw_scale = (self.dpi / 96.0) * zoom.max(1.0);
-        let quantized_scale: f32 = if raw_scale <= 2.0 {
-            2.0
-        } else if raw_scale <= 3.0 {
-            3.0
-        } else {
-            4.0
-        };
-        let max_fit_scale = (MAX_PAGE_TEX_DIM / page.paper.page_width_px.max(1.0))
-            .min(MAX_PAGE_TEX_DIM / page.paper.page_height_px.max(1.0));
-        let target_scale = quantized_scale.min(max_fit_scale).max(1.0);
+        let target_scale = compute_page_cache_scale(
+            self.dpi,
+            zoom,
+            page.paper.page_width_px,
+            page.paper.page_height_px,
+        );
         let desired_w = (page.paper.page_width_px * target_scale).round().max(64.0) as u32;
         let desired_h = (page.paper.page_height_px * target_scale).round().max(64.0) as u32;
         let bg_ver = page.background.as_ref().map(|b| b.version).unwrap_or(0);
@@ -614,6 +631,18 @@ impl D2DRenderer {
         stroke: &InkStroke,
         paper: &PaperConfig,
     ) -> EngineResult<()> {
+        self.append_dry_stroke_prebuilt(page_idx, stroke, None, paper)
+    }
+
+    /// O(1) incremental bake of one newly-committed stroke into its page dry bitmap,
+    /// reusing a prebuilt `ID2D1Ink` + `ID2D1InkStyle` pair when the stroke has >= 2 points.
+    pub fn append_dry_stroke_prebuilt(
+        &mut self,
+        page_idx: usize,
+        stroke: &InkStroke,
+        prebuilt: Option<(&ID2D1Ink, &ID2D1InkStyle)>,
+        paper: &PaperConfig,
+    ) -> EngineResult<()> {
         let Some(entry) = self.page_cache.get(&page_idx) else {
             return Ok(());
         };
@@ -630,7 +659,17 @@ impl D2DRenderer {
             self.dc.BeginDraw();
             self.dc.SetTransform(&Mat3x2::identity());
         }
-        let draw_res = draw_stroke_d2d(&self.dc, stroke, paper.is_dark_paper, &mut self.brush_cache);
+        let draw_res = match prebuilt {
+            Some((ink, style)) if stroke.points.len() >= 2 => draw_prebuilt_ink_d2d(
+                &self.dc,
+                stroke,
+                ink,
+                style,
+                paper.is_dark_paper,
+                &mut self.brush_cache,
+            ),
+            _ => draw_stroke_d2d(&self.dc, stroke, paper.is_dark_paper, &mut self.brush_cache),
+        };
         let end_res = unsafe { self.dc.EndDraw(None, None) };
         unsafe {
             self.dc.SetDpi(self.dpi, self.dpi);
@@ -646,7 +685,7 @@ impl D2DRenderer {
                 self.recreate_all_resources()?;
                 return Ok(());
             }
-            return Err(EngineError::gpu("EndDraw(append_dry_stroke)", e));
+            return Err(EngineError::gpu("EndDraw(append_dry_stroke_prebuilt)", e));
         }
         draw_res
     }
@@ -663,6 +702,7 @@ impl D2DRenderer {
         camera: &Camera2D,
         eraser_cursor_world: Option<(f32, f32, f32)>,
         writing_area_mode: u32,
+        is_interactive_frame: bool,
     ) -> EngineResult<()> {
         if self.viewport_w_px == 0 || self.viewport_h_px == 0 {
             return Ok(());
@@ -670,8 +710,9 @@ impl D2DRenderer {
         self.frame_counter += 1;
 
         if !self.frame_latency_waitable.is_invalid() {
+            let wait_ms = if is_interactive_frame { 0 } else { 8 };
             unsafe {
-                let _ = WaitForSingleObjectEx(self.frame_latency_waitable, 50, false);
+                let _ = WaitForSingleObjectEx(self.frame_latency_waitable, wait_ms, false);
             }
         }
 
@@ -748,24 +789,29 @@ impl D2DRenderer {
                 bottom: page.paper.page_height_px,
             };
 
+            let shadow_col = D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: if is_dark_desk { 0.42 } else { 0.08 },
+            };
+            let shadow_brush = self.brush_cache.get_solid_brush(&self.dc, shadow_col);
+            let interp = if is_interactive_frame || (camera.zoom - 1.0).abs() < 0.02 {
+                D2D1_INTERPOLATION_MODE_LINEAR
+            } else {
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+            };
+
             unsafe {
                 self.dc.SetTransform(&page_mat);
-                if let Ok(shadow) = self.dc.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: if is_dark_desk { 0.42 } else { 0.08 },
-                    },
-                    None,
-                ) {
+                if let Ok(ref shadow) = shadow_brush {
                     let sr = D2D_RECT_F {
                         left: 0.0,
                         top: 2.0,
                         right: page.paper.page_width_px + 1.0,
                         bottom: page.paper.page_height_px + 3.0,
                     };
-                    self.dc.FillRectangle(&sr, &shadow);
+                    self.dc.FillRectangle(&sr, shadow);
                 }
 
                 if let Some(entry) = self.page_cache.get(&idx) {
@@ -773,7 +819,7 @@ impl D2DRenderer {
                         &entry.dry_bitmap,
                         Some(&page_rect),
                         1.0,
-                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                        interp,
                         None,
                         None,
                     );
@@ -892,13 +938,15 @@ impl D2DRenderer {
                 radiusX: er,
                 radiusY: er,
             };
+            let fill_brush = self.brush_cache.get_solid_brush(&self.dc, fill_col);
+            let ring_brush = self.brush_cache.get_solid_brush(&self.dc, ring_col);
             unsafe {
-                if let Ok(fb) = self.dc.CreateSolidColorBrush(&fill_col, None) {
-                    self.dc.FillEllipse(&ell, &fb);
+                if let Ok(ref fb) = fill_brush {
+                    self.dc.FillEllipse(&ell, fb);
                 }
-                if let Ok(rb) = self.dc.CreateSolidColorBrush(&ring_col, None) {
+                if let Ok(ref rb) = ring_brush {
                     self.dc
-                        .DrawEllipse(&ell, &rb, 1.5 / camera.zoom.max(0.5), None);
+                        .DrawEllipse(&ell, rb, 1.5 / camera.zoom.max(0.5), None);
                 }
             }
         }
@@ -1643,4 +1691,40 @@ fn draw_paper_background(dc: &ID2D1DeviceContext2, paper: &PaperConfig) -> Engin
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_cache_scale_stays_sharp_and_respects_4096_cap_on_a2_pages() {
+        let a4_1x = compute_page_cache_scale(96.0, 1.0, 794.0, 1123.0);
+        assert!(
+            (a4_1x - 1.5).abs() < 1e-3 || (a4_1x - 2.0).abs() < 1e-3,
+            "unexpected a4_1x scale: {a4_1x}"
+        );
+
+        let a2_zoomed = compute_page_cache_scale(144.0, 2.5, 1588.0, 2246.0);
+        assert!(
+            2246.0 * a2_zoomed <= 4096.5,
+            "exceeded 4096px cap: {}",
+            2246.0 * a2_zoomed
+        );
+        assert!(a2_zoomed >= 1.0, "scale fell below 1.0: {a2_zoomed}");
+    }
+
+    #[test]
+    fn page_cache_scale_quantizes_tiers_without_thrashing() {
+        let s1 = compute_page_cache_scale(96.0, 1.0, 794.0, 1123.0);
+        let s14 = compute_page_cache_scale(96.0, 1.4, 794.0, 1123.0);
+        assert_eq!(s1, s14);
+        assert!((s1 - 1.5).abs() < 1e-6);
+
+        let s20 = compute_page_cache_scale(96.0, 2.0, 794.0, 1123.0);
+        assert!((s20 - 2.0).abs() < 1e-6);
+
+        let s30 = compute_page_cache_scale(96.0, 3.0, 794.0, 1123.0);
+        assert!((s30 - 3.0).abs() < 1e-6);
+    }
 }
