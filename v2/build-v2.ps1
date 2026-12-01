@@ -1,5 +1,6 @@
 param(
-    [string]$Configuration = "Release"
+    [string]$Configuration = "Release",
+    [switch]$FrameworkDependent
 )
 
 $ErrorActionPreference = "Stop"
@@ -33,8 +34,9 @@ try {
     $outDir = Join-Path $v2Root "artifacts\StitchInkV2"
     if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
 
-    Write-Host "[5/5] Publishing clean StitchInkV2 -> $outDir"
-    dotnet publish "src\StitchInk.V2.App\StitchInk.V2.App.csproj" -c $Configuration -r win-x64 --self-contained false -p:Platform=x64 -o $outDir
+    $scFlag = if ($FrameworkDependent) { "false" } else { "true" }
+    Write-Host "[5/5] Publishing clean StitchInkV2 (SelfContained=$scFlag) -> $outDir"
+    dotnet publish "src\StitchInk.V2.App\StitchInk.V2.App.csproj" -c $Configuration -r win-x64 --self-contained $scFlag -p:Platform=x64 -o $outDir
     if ($LASTEXITCODE -ne 0) { throw "Publish failed." }
 
     # Ensure no PDB leftovers remain in Release publish directory

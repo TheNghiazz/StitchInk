@@ -2,7 +2,7 @@
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package Name="StitchInk"
            Manufacturer="Tran The Nghia"
-           Version="1.0.0.0"
+           Version="$(var.ProductVersion)"
            UpgradeCode="E4B27D1A-8F3C-4B21-9C14-7A2F51E8C301"
            Scope="perUser"
            InstallerVersion="500"
@@ -49,12 +49,12 @@
     <ComponentGroup Id="AppPayloadGroup" Directory="INSTALLFOLDER">
       <Component Id="MainExecutableComponent" Guid="7C21E5A9-4B13-48F2-9B10-6321D4A9C101">
         <File Id="StitchInkExe"
-              Source="$(var.PublishDir)\StitchInk.exe"
+              Source="$(var.PublishDir)\StitchInkV2.exe"
               KeyPath="yes" />
       </Component>
 
       <Files Include="$(var.PublishDir)\**">
-        <Exclude Files="$(var.PublishDir)\StitchInk.exe" />
+        <Exclude Files="$(var.PublishDir)\StitchInkV2.exe" />
         <Exclude Files="$(var.PublishDir)\**\*.pdb" />
       </Files>
     </ComponentGroup>

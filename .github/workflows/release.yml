@@ -26,26 +26,41 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Build, Run All Unit Tests & Publish StitchInkV2
+      - name: Build, Run All Unit Tests & Publish Self-Contained StitchInkV2
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
+          $shortVer = "2.0.0"
           if ($tag -match '^v(\d+\.\d+\.\d+)$') {
-            $ver = "$($Matches[1]).0"
+            $shortVer = $Matches[1]
+            $ver = "$shortVer.0"
             $csproj = "v2/src/StitchInk.V2.App/StitchInk.V2.App.csproj"
             (Get-Content $csproj -Raw) -replace '<Version>[^<]+</Version>', "<Version>$ver</Version>" | Set-Content $csproj -Encoding UTF8
           }
+          "SHORT_VER=$shortVer" >> $env:GITHUB_ENV
           powershell -ExecutionPolicy Bypass -File ".\v2\build-v2.ps1"
 
-      - name: Package Release ZIP & SHA256SUMS.txt
+      - name: Build Windows MSI Installer (WiX v5)
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File ".\installer\build-installer.ps1" -Version "$env:SHORT_VER" -SkipBuild
+
+      - name: Package Release MSI, ZIP & SHA256SUMS.txt
         shell: pwsh
         run: |
           $stage = Join-Path $env:RUNNER_TEMP "release_assets"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $msiName = "StitchInk-$env:SHORT_VER-win-x64.msi"
+          $msiPath = Join-Path $stage $msiName
+          Copy-Item -Path "v2\artifacts\$msiName" -Destination $msiPath -Force
+
           $zipPath = Join-Path $stage "StitchInkV2-win-x64.zip"
-          Compress-Archive -Path "v2\artifacts\StitchInkV2\*" -DestinationPath $zipPath -Force
-          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  StitchInkV2-win-x64.zip" | Set-Content -Path (Join-Path $stage "SHA256SUMS.txt") -Encoding ASCII
+          Compress-Archive -Path "v2\artifacts\StitchInkV2\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $msiHash = (Get-FileHash -Path $msiPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$zipHash  StitchInkV2-win-x64.zip`n$msiHash  $msiName`n" | Set-Content -Path (Join-Path $stage "SHA256SUMS.txt") -Encoding ASCII -NoNewline
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -53,5 +68,6 @@ jobs:
         with:
           generate_release_notes: true
           files: |
+            ${{ runner.temp }}/release_assets/StitchInk-*.msi
             ${{ runner.temp }}/release_assets/StitchInkV2-win-x64.zip
             ${{ runner.temp }}/release_assets/SHA256SUMS.txt

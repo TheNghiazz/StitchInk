@@ -1,43 +1,42 @@
 param(
     [string]$Configuration = "Release",
     [string]$Runtime = "win-x64",
-    [string]$Version = "1.0.0.0",
-    [switch]$SkipInstaller
+    [string]$Version = "2.0.0",
+    [switch]$SkipBuild
 )
 
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 try {
-    $publishDir = Join-Path $repoRoot "artifacts\StitchInk"
-    $msiOut = Join-Path $repoRoot "artifacts\StitchInk-$Version-$Runtime.msi"
+    $publishDir = Join-Path $repoRoot "v2\artifacts\StitchInkV2"
+    $normalizedVer = if ($Version -match '^\d+\.\d+\.\d+$') { "$Version.0" } else { $Version }
+    $shortVer = ($normalizedVer -split '\.')[0..2] -join '.'
+    $msiOut = Join-Path $repoRoot "v2\artifacts\StitchInk-$shortVer-$Runtime.msi"
 
-    if (Test-Path $publishDir) {
-        Remove-Item -Recurse -Force $publishDir
+    if (-not $SkipBuild) {
+        Write-Host "[1/2] Building & testing self-contained StitchInk v2 ($Configuration)..."
+        powershell -ExecutionPolicy Bypass -File (Join-Path $repoRoot "v2\build-v2.ps1") -Configuration $Configuration
+        if ($LASTEXITCODE -ne 0) { throw "v2/build-v2.ps1 failed." }
     }
 
-    Write-Host "[1/3] Running unit tests..."
-    dotnet test "tests\InkFlow.Core.Tests\InkFlow.Core.Tests.csproj" -c $Configuration
-    if ($LASTEXITCODE -ne 0) { throw "Core tests failed." }
-    dotnet test "tests\InkFlow.Storage.Tests\InkFlow.Storage.Tests.csproj" -c $Configuration
-    if ($LASTEXITCODE -ne 0) { throw "Storage tests failed." }
-
-    Write-Host "[2/3] Publishing clean self-contained StitchInk ($Runtime) -> $publishDir"
-    dotnet publish "src\InkFlow.App\InkFlow.App.csproj" -c $Configuration -r $Runtime -p:Platform=x64 -o $publishDir
-    if ($LASTEXITCODE -ne 0) { throw "Publish failed." }
-
-    if ($SkipInstaller) {
-        Write-Host "[3/3] Skipped MSI installer (-SkipInstaller). App ready at $publishDir\StitchInk.exe"
-        return
+    if (-not (Test-Path (Join-Path $publishDir "StitchInkV2.exe"))) {
+        throw "Publish output not found at $publishDir\StitchInkV2.exe. Run without -SkipBuild first."
     }
 
-    Write-Host "[3/3] Building WiX MSI installer -> $msiOut"
+    Write-Host "[2/2] Building WiX MSI installer -> $msiOut"
     dotnet tool restore | Out-Null
-    dotnet wix build "installer\StitchInk.wxs" -ext WixToolset.UI.wixext -arch x64 -d "PublishDir=$publishDir" -o $msiOut
+    dotnet wix extension add WixToolset.UI.wixext 2>$null | Out-Null
+    dotnet wix build "installer\StitchInk.wxs" `
+        -ext WixToolset.UI.wixext `
+        -arch x64 `
+        -d "PublishDir=$publishDir" `
+        -d "ProductVersion=$normalizedVer" `
+        -o $msiOut
     if ($LASTEXITCODE -ne 0) { throw "WiX build failed." }
 
     $info = Get-Item $msiOut
-    Write-Host ("Built {0} ({1:N2} MB)" -f $info.FullName, ($info.Length / 1MB))
+    Write-Host ("SUCCESS: Built {0} ({1:N2} MB)" -f $info.FullName, ($info.Length / 1MB))
 }
 finally {
     Pop-Location

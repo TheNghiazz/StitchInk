@@ -16,6 +16,7 @@ v2/rust/**/target/
 
 # Release packages & temp zips
 *.zip
+*.msi
 SHA256SUMS.txt
 
 # IDE & OS
