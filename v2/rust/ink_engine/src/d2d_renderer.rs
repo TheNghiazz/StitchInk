@@ -1,5 +1,5 @@
 use crate::error::{EngineError, EngineResult};
-use crate::ink_brushes::{draw_stroke_d2d, ActiveWetInk, PencilGrainCache};
+use crate::ink_brushes::{draw_stroke_d2d, ActiveWetInk, InkBrushCache};
 use crate::palm_camera::Camera2D;
 use crate::ruler::RulerState;
 use crate::scene::{DocumentScene, EnginePage, InkStroke};
@@ -77,7 +77,7 @@ pub struct D2DRenderer {
 
     page_cache: HashMap<usize, CachedPageGpu>,
     frame_counter: u64,
-    pencil_cache: PencilGrainCache,
+    brush_cache: InkBrushCache,
 }
 
 impl Drop for D2DRenderer {
@@ -124,7 +124,7 @@ impl D2DRenderer {
             backbuffer_bitmap: None,
             page_cache: HashMap::new(),
             frame_counter: 0,
-            pencil_cache: PencilGrainCache::default(),
+            brush_cache: InkBrushCache::default(),
         };
 
         renderer.bind_backbuffer()?;
@@ -339,7 +339,7 @@ impl D2DRenderer {
         }
         self.backbuffer_bitmap = None;
         self.page_cache.clear();
-        self.pencil_cache.clear();
+        self.brush_cache.clear();
         if !self.frame_latency_waitable.is_invalid() {
             unsafe {
                 let _ = CloseHandle(self.frame_latency_waitable);
@@ -575,7 +575,7 @@ impl D2DRenderer {
                 draw_text_d2d(&self.dwrite_factory, &self.dc, tx, page.paper.is_dark_paper)?;
             }
             for st in &page.strokes {
-                draw_stroke_d2d(&self.dc, st, page.paper.is_dark_paper, &mut self.pencil_cache)?;
+                draw_stroke_d2d(&self.dc, st, page.paper.is_dark_paper, &mut self.brush_cache)?;
             }
             Ok(())
         })();
@@ -630,7 +630,7 @@ impl D2DRenderer {
             self.dc.BeginDraw();
             self.dc.SetTransform(&Mat3x2::identity());
         }
-        let draw_res = draw_stroke_d2d(&self.dc, stroke, paper.is_dark_paper, &mut self.pencil_cache);
+        let draw_res = draw_stroke_d2d(&self.dc, stroke, paper.is_dark_paper, &mut self.brush_cache);
         let end_res = unsafe { self.dc.EndDraw(None, None) };
         unsafe {
             self.dc.SetDpi(self.dpi, self.dpi);
@@ -786,7 +786,7 @@ impl D2DRenderer {
             // Laserpoint draft strokes (cleared when switching away from Laserpoint)
             for (l_idx, l_stroke) in &doc.laser_strokes {
                 if *l_idx == idx {
-                    if let Err(e) = draw_stroke_d2d(&self.dc, l_stroke, page.paper.is_dark_paper, &mut self.pencil_cache) {
+                    if let Err(e) = draw_stroke_d2d(&self.dc, l_stroke, page.paper.is_dark_paper, &mut self.brush_cache) {
                         draw_err = Err(e);
                     }
                 }
@@ -794,7 +794,7 @@ impl D2DRenderer {
 
             if let Some((w_idx, ref mut wet)) = wet_ink {
                 if w_idx == idx {
-                    if let Err(e) = wet.draw(&self.dc, page.paper.is_dark_paper, &mut self.pencil_cache) {
+                    if let Err(e) = wet.draw(&self.dc, page.paper.is_dark_paper, &mut self.brush_cache) {
                         draw_err = Err(e);
                     }
                 }

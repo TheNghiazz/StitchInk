@@ -1,18 +1,116 @@
 use crate::error::{EngineError, EngineResult};
 use crate::scene::{InkPoint, InkStroke};
 use crate::types::{adapt_argb_for_paper, PenKind};
+use std::collections::HashMap;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1BitmapBrush, ID2D1DeviceContext2, ID2D1Ink, ID2D1InkStyle,
-    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
+    ID2D1Bitmap1, ID2D1BitmapBrush, ID2D1Brush, ID2D1DeviceContext2, ID2D1Factory, ID2D1Ink,
+    ID2D1InkStyle, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_BITMAP_BRUSH_PROPERTIES1,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_WRAP, D2D1_INK_BEZIER_SEGMENT, D2D1_INK_NIB_SHAPE_ROUND,
     D2D1_INK_NIB_SHAPE_SQUARE, D2D1_INK_POINT, D2D1_INK_STYLE_PROPERTIES,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_PRIMITIVE_BLEND_MIN, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_MIN,
+    D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+const MAX_SOLID_BRUSHES: usize = 32;
+
+/// Quantizes clamped `0.0..=1.0` RGBA channels to `u8` packed into `u32` (ARGB order).
+pub fn color_key(c: D2D1_COLOR_F) -> u32 {
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = (c.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+fn ink_style_bucket(kind: PenKind) -> u8 {
+    match kind {
+        PenKind::Calligraphy => 2,
+        PenKind::HighlighterChisel => 1,
+        _ => 0,
+    }
+}
+
+/// Device-scoped GPU cache of solid color brushes, ink nib styles, round stroke style, and pencil grain.
+#[derive(Default)]
+pub struct InkBrushCache {
+    solid_brushes: HashMap<u32, ID2D1SolidColorBrush>,
+    ink_styles: HashMap<u8, ID2D1InkStyle>,
+    round_stroke_style: Option<ID2D1StrokeStyle>,
+    pub pencil: PencilGrainCache,
+}
+
+impl InkBrushCache {
+    pub fn clear(&mut self) {
+        self.solid_brushes.clear();
+        self.ink_styles.clear();
+        self.round_stroke_style = None;
+        self.pencil.clear();
+    }
+
+    pub fn get_solid_brush(
+        &mut self,
+        dc: &ID2D1DeviceContext2,
+        color: D2D1_COLOR_F,
+    ) -> EngineResult<ID2D1SolidColorBrush> {
+        let key = color_key(color);
+        if let Some(brush) = self.solid_brushes.get(&key) {
+            return Ok(brush.clone());
+        }
+        if self.solid_brushes.len() >= MAX_SOLID_BRUSHES {
+            self.solid_brushes.clear();
+        }
+        let brush = unsafe {
+            dc.CreateSolidColorBrush(&color, None)
+                .map_err(|e| EngineError::gpu("CreateSolidColorBrush", e))?
+        };
+        self.solid_brushes.insert(key, brush.clone());
+        Ok(brush)
+    }
+
+    pub fn get_ink_style(
+        &mut self,
+        dc: &ID2D1DeviceContext2,
+        kind: PenKind,
+    ) -> EngineResult<ID2D1InkStyle> {
+        let bucket = ink_style_bucket(kind);
+        if let Some(style) = self.ink_styles.get(&bucket) {
+            return Ok(style.clone());
+        }
+        let style = create_ink_style(dc, kind)?;
+        self.ink_styles.insert(bucket, style.clone());
+        Ok(style)
+    }
+
+    fn get_round_stroke_style(&mut self, dc: &ID2D1DeviceContext2) -> EngineResult<ID2D1StrokeStyle> {
+        if let Some(ref style) = self.round_stroke_style {
+            return Ok(style.clone());
+        }
+        let factory: ID2D1Factory = unsafe {
+            dc.GetFactory()
+                .map_err(|e| EngineError::gpu("ID2D1DeviceContext::GetFactory", e))?
+        };
+        let props = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            dashCap: D2D1_CAP_STYLE_ROUND,
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            ..Default::default()
+        };
+        let style = unsafe {
+            factory
+                .CreateStrokeStyle(&props, None)
+                .map_err(|e| EngineError::gpu("CreateStrokeStyle(round)", e))?
+        };
+        self.round_stroke_style = Some(style.clone());
+        Ok(style)
+    }
+}
 
 /// Cached GPU 128x128 tileable procedural graphite grain brush for Pencil strokes.
 #[derive(Default)]
@@ -298,6 +396,7 @@ pub struct ActiveWetInk {
     gpu_ink: Option<ID2D1Ink>,
     gpu_style: Option<ID2D1InkStyle>,
     gpu_points: Vec<D2D1_INK_POINT>,
+    predicted_tip: Option<(f32, f32, f32)>,
 }
 
 impl ActiveWetInk {
@@ -307,6 +406,7 @@ impl ActiveWetInk {
             gpu_ink: None,
             gpu_style: None,
             gpu_points: Vec::with_capacity(128),
+            predicted_tip: None,
         }
     }
 
@@ -314,17 +414,28 @@ impl ActiveWetInk {
         self.gpu_ink = None;
         self.gpu_style = None;
         self.gpu_points.clear();
+        self.predicted_tip = None;
     }
 
     pub fn push_point(&mut self, pt: InkPoint) {
         self.stroke.points.push(pt);
     }
 
+    /// Sets a visual-only predicted wet tip `(x, y, pressure)` without mutating committed stroke points.
+    pub fn set_predicted_tip(&mut self, tip: Option<(f32, f32, f32)>) {
+        self.predicted_tip = tip;
+    }
+
+    /// Moves out the committed stroke and live GPU ink/style for O(1) wet-to-dry baking on pen-up.
+    pub fn take_for_dry_bake(self) -> (InkStroke, Option<ID2D1Ink>, Option<ID2D1InkStyle>) {
+        (self.stroke, self.gpu_ink, self.gpu_style)
+    }
+
     pub fn draw(
         &mut self,
         dc: &ID2D1DeviceContext2,
         is_dark_paper: bool,
-        pencil_cache: &mut PencilGrainCache,
+        cache: &mut InkBrushCache,
     ) -> EngineResult<()> {
         let n = self.stroke.points.len();
         if n == 0 {
@@ -332,7 +443,7 @@ impl ActiveWetInk {
         }
 
         if self.gpu_style.is_none() {
-            self.gpu_style = Some(create_ink_style(dc, self.stroke.kind())?);
+            self.gpu_style = Some(cache.get_ink_style(dc, self.stroke.kind())?);
         }
 
         if self.gpu_ink.is_none() {
@@ -398,15 +509,35 @@ impl ActiveWetInk {
                         .map_err(|e| EngineError::gpu("AddSegments(wet)", e))?;
                 }
             }
-        } else if n == 1 {
-            // Single-dot tap before movement
-            let p0 = self.gpu_points[0];
-            draw_dot(dc, &self.stroke, p0, is_dark_paper, pencil_cache)?;
-            return Ok(());
         }
 
-        let style = self.gpu_style.as_ref().expect("initialized above");
-        draw_ink_with_style(dc, &self.stroke, ink, style, is_dark_paper, pencil_cache)
+        if n == 1 {
+            // Single-dot tap before movement
+            let p0 = self.gpu_points[0];
+            draw_dot(dc, &self.stroke, p0, is_dark_paper, cache)?;
+        } else {
+            let style = self.gpu_style.as_ref().expect("initialized above");
+            draw_prebuilt_ink_d2d(dc, &self.stroke, ink, style, is_dark_paper, cache)?;
+        }
+
+        // Visual-only predicted wet tip (never mutated into gpu_ink or stroke.points)
+        if let (Some((px, py, _)), Some(last)) = (self.predicted_tip, self.gpu_points.last().copied()) {
+            if px.is_finite() && py.is_finite() {
+                let dist = (px - last.x).hypot(py - last.y);
+                if dist.is_finite() && (0.5..=18.0).contains(&dist) {
+                    draw_predicted_tip_segment(
+                        dc,
+                        &self.stroke,
+                        last,
+                        (px, py),
+                        is_dark_paper,
+                        cache,
+                    )?;
+                }
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -414,14 +545,27 @@ pub fn draw_stroke_d2d(
     dc: &ID2D1DeviceContext2,
     stroke: &InkStroke,
     is_dark_paper: bool,
-    pencil_cache: &mut PencilGrainCache,
+    cache: &mut InkBrushCache,
 ) -> EngineResult<()> {
     if stroke.points.is_empty() {
         return Ok(());
     }
     let ink = build_full_ink(dc, stroke, false)?;
-    let style = create_ink_style(dc, stroke.kind())?;
-    draw_ink_with_style(dc, stroke, &ink, &style, is_dark_paper, pencil_cache)
+    let style = cache.get_ink_style(dc, stroke.kind())?;
+    draw_prebuilt_ink_d2d(dc, stroke, &ink, &style, is_dark_paper, cache)
+}
+
+pub fn draw_prebuilt_ink_d2d(
+    dc: &ID2D1DeviceContext2,
+    stroke: &InkStroke,
+    ink: &ID2D1Ink,
+    style: &ID2D1InkStyle,
+    is_dark_paper: bool,
+    cache: &mut InkBrushCache,
+) -> EngineResult<()> {
+    with_stroke_brush(dc, stroke, is_dark_paper, cache, |brush| unsafe {
+        dc.DrawInk(ink, brush, style);
+    })
 }
 
 fn draw_dot(
@@ -429,67 +573,76 @@ fn draw_dot(
     stroke: &InkStroke,
     p0: D2D1_INK_POINT,
     is_dark_paper: bool,
-    pencil_cache: &mut PencilGrainCache,
+    cache: &mut InkBrushCache,
 ) -> EngineResult<()> {
-    let kind = stroke.kind();
-    let ellipse = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+    let ellipse = D2D1_ELLIPSE {
         point: D2D_POINT_2F { x: p0.x, y: p0.y },
         radiusX: p0.radius,
         radiusY: p0.radius,
     };
-
-    if kind == PenKind::Pencil {
-        let brush = pencil_cache.get_or_create(dc, stroke.color_argb, stroke.opacity, is_dark_paper)?;
-        unsafe { dc.FillEllipse(&ellipse, &brush) };
-        return Ok(());
-    }
-
-    let color = resolve_d2d_color(stroke, is_dark_paper);
-    let brush = unsafe {
-        dc.CreateSolidColorBrush(&color, None)
-            .map_err(|e| EngineError::gpu("CreateSolidColorBrush(dot)", e))?
-    };
-
-    let prev_blend = unsafe { dc.GetPrimitiveBlend() };
-    if kind.is_highlighter() && !is_dark_paper {
-        unsafe { dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_MIN) };
-    }
-    unsafe { dc.FillEllipse(&ellipse, &brush) };
-    if kind.is_highlighter() && !is_dark_paper {
-        unsafe { dc.SetPrimitiveBlend(prev_blend) };
-    }
-    Ok(())
+    with_stroke_brush(dc, stroke, is_dark_paper, cache, |brush| unsafe {
+        dc.FillEllipse(&ellipse, brush);
+    })
 }
 
-fn draw_ink_with_style(
+fn draw_predicted_tip_segment(
     dc: &ID2D1DeviceContext2,
     stroke: &InkStroke,
-    ink: &ID2D1Ink,
-    style: &ID2D1InkStyle,
+    last: D2D1_INK_POINT,
+    tip_xy: (f32, f32),
     is_dark_paper: bool,
-    pencil_cache: &mut PencilGrainCache,
+    cache: &mut InkBrushCache,
 ) -> EngineResult<()> {
-    let kind = stroke.kind();
+    let round_style = cache.get_round_stroke_style(dc)?;
+    let stroke_width = (last.radius * 2.0).max(0.7);
+    let p0 = D2D_POINT_2F { x: last.x, y: last.y };
+    let p1 = D2D_POINT_2F {
+        x: tip_xy.0,
+        y: tip_xy.1,
+    };
+    with_stroke_brush(dc, stroke, is_dark_paper, cache, |brush| unsafe {
+        dc.DrawLine(p0, p1, brush, stroke_width, &round_style);
+    })
+}
 
+fn with_stroke_brush<F>(
+    dc: &ID2D1DeviceContext2,
+    stroke: &InkStroke,
+    is_dark_paper: bool,
+    cache: &mut InkBrushCache,
+    draw: F,
+) -> EngineResult<()>
+where
+    F: FnOnce(&ID2D1Brush),
+{
+    let kind = stroke.kind();
     if kind == PenKind::Pencil {
-        let brush = pencil_cache.get_or_create(dc, stroke.color_argb, stroke.opacity, is_dark_paper)?;
-        unsafe { dc.DrawInk(ink, &brush, style) };
+        let brush =
+            cache
+                .pencil
+                .get_or_create(dc, stroke.color_argb, stroke.opacity, is_dark_paper)?;
+        let brush_base: ID2D1Brush = brush.into();
+        draw(&brush_base);
         return Ok(());
     }
 
     let color = resolve_d2d_color(stroke, is_dark_paper);
-    let brush = unsafe {
-        dc.CreateSolidColorBrush(&color, None)
-            .map_err(|e| EngineError::gpu("CreateSolidColorBrush", e))?
-    };
+    let brush = cache.get_solid_brush(dc, color)?;
+    let brush_base: ID2D1Brush = brush.into();
 
     let use_min = kind.is_highlighter() && !is_dark_paper;
-    if use_min {
+    let prev_blend = if use_min {
+        let prev = unsafe { dc.GetPrimitiveBlend() };
         unsafe { dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_MIN) };
-    }
-    unsafe { dc.DrawInk(ink, &brush, style) };
-    if use_min {
-        unsafe { dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER) };
+        Some(prev)
+    } else {
+        None
+    };
+
+    draw(&brush_base);
+
+    if let Some(prev) = prev_blend {
+        unsafe { dc.SetPrimitiveBlend(prev) };
     }
     Ok(())
 }
@@ -517,4 +670,118 @@ fn resolve_d2d_color(stroke: &InkStroke, is_dark_paper: bool) -> D2D1_COLOR_F {
 
     let (r, g, b, a) = adapt_argb_for_paper(stroke.color_argb, is_dark_paper, Some(stroke.opacity));
     D2D1_COLOR_F { r, g, b, a }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::InkPoint;
+
+    #[test]
+    fn predicted_tip_never_mutates_committed_stroke_points() {
+        let stroke = InkStroke {
+            id: "s1".to_string(),
+            pen_kind: PenKind::Fountain as u32,
+            color_argb: 0xFF000000,
+            base_width_px: 3.0,
+            opacity: 1.0,
+            pressure_enabled: true,
+            points: vec![
+                InkPoint {
+                    x: 10.0,
+                    y: 10.0,
+                    pressure: 0.5,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    timestamp_ms: 100,
+                },
+                InkPoint {
+                    x: 25.0,
+                    y: 10.0,
+                    pressure: 0.5,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    timestamp_ms: 108,
+                },
+            ],
+        };
+        let mut wet = ActiveWetInk::new(stroke);
+        wet.set_predicted_tip(Some((34.0, 10.0, 0.6)));
+        assert_eq!(wet.stroke.points.len(), 2);
+        let (committed, _, _) = wet.take_for_dry_bake();
+        assert_eq!(committed.points.len(), 2);
+        assert!((committed.points[1].x - 25.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn color_cache_key_distinguishes_alpha_and_rgb() {
+        let k1 = color_key(D2D1_COLOR_F {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        });
+        let k2 = color_key(D2D1_COLOR_F {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.5,
+        });
+        let k3 = color_key(D2D1_COLOR_F {
+            r: 0.0,
+            g: 0.0,
+            b: 1.0,
+            a: 1.0,
+        });
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_ne!(k2, k3);
+    }
+
+    #[test]
+    fn color_key_clamps_out_of_range_channels() {
+        let clamped_low = color_key(D2D1_COLOR_F {
+            r: -0.5,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        });
+        assert_eq!(clamped_low, 0x0000_0000);
+
+        let clamped_high = color_key(D2D1_COLOR_F {
+            r: 1.5,
+            g: 1.0,
+            b: 2.0,
+            a: 1.2,
+        });
+        assert_eq!(clamped_high, 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn ink_style_bucket_groups_into_three_nib_styles() {
+        assert_eq!(ink_style_bucket(PenKind::Fountain), 0);
+        assert_eq!(ink_style_bucket(PenKind::Ballpoint), 0);
+        assert_eq!(ink_style_bucket(PenKind::Pencil), 0);
+        assert_eq!(ink_style_bucket(PenKind::HighlighterRound), 0);
+        assert_eq!(ink_style_bucket(PenKind::HighlighterChisel), 1);
+        assert_eq!(ink_style_bucket(PenKind::Calligraphy), 2);
+    }
+
+    #[test]
+    fn invalidate_gpu_clears_predicted_tip() {
+        let stroke = InkStroke {
+            id: "s2".to_string(),
+            pen_kind: PenKind::Ballpoint as u32,
+            color_argb: 0xFF112233,
+            base_width_px: 2.5,
+            opacity: 1.0,
+            pressure_enabled: false,
+            points: vec![],
+        };
+        let mut wet = ActiveWetInk::new(stroke);
+        wet.set_predicted_tip(Some((12.0, 14.0, 0.5)));
+        assert!(wet.predicted_tip.is_some());
+        wet.invalidate_gpu();
+        assert!(wet.predicted_tip.is_none());
+    }
 }
