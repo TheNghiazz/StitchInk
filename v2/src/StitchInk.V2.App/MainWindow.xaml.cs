@@ -3,6 +3,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -94,6 +95,9 @@ public partial class MainWindow : Window
     private int _pasteCountSinceCopy;
     private bool _hasActiveSelection;
     private List<RustInkStrokeDto> _recognizeSourceStrokes = [];
+    private HwndSource? _mainHwndSource;
+    private Popup? _lastClosedOnTargetPopup;
+    private long _lastClosedOnTargetTick;
 
     private PenProfile ActivePen
     {
@@ -139,6 +143,10 @@ public partial class MainWindow : Window
         InkHost.SelectionChanged += OnEngineSelectionChanged;
         InkHost.AcceleratorKeyDown += HandleCanvasShortcutKey;
         Loaded += OnWindowLoaded;
+        Deactivated += OnWindowDismissPopups;
+        LocationChanged += OnWindowDismissPopups;
+        SizeChanged += OnWindowSizeDismissPopups;
+        ComponentDispatcher.ThreadFilterMessage += OnThreadFilterMessage;
 
         BrowseScreen.Initialize(_catalogDb, _workspaceRoot, _pdfService);
         BrowseScreen.BackRequested += CloseBrowseScreen;
@@ -185,6 +193,12 @@ public partial class MainWindow : Window
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
+        IntPtr hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero)
+        {
+            _mainHwndSource = HwndSource.FromHwnd(hwnd);
+            _mainHwndSource?.AddHook(OnMainWindowWndProc);
+        }
         TryApplyWin11LightTitleBar();
     }
 
@@ -382,10 +396,126 @@ public partial class MainWindow : Window
         }
     }
 
+    private Popup[] GetDismissiblePopups() =>
+    [
+        SidebarPopup,
+        ActionsPopup,
+        PageJumpPopup,
+        PaperPopup,
+        PenPopup,
+        ShapesPopup,
+        EraserPopup,
+        SelectPopup,
+        TextInputPopup,
+        RecognizePopup
+    ];
+
+    private bool IsToggleButtonPopup(Popup popup) =>
+        ReferenceEquals(popup, SidebarPopup)
+        || ReferenceEquals(popup, PaperPopup)
+        || ReferenceEquals(popup, PenPopup)
+        || ReferenceEquals(popup, ShapesPopup)
+        || ReferenceEquals(popup, EraserPopup)
+        || ReferenceEquals(popup, SelectPopup)
+        || ReferenceEquals(popup, RecognizePopup);
+
+    private bool HasOpenDismissiblePopup()
+    {
+        foreach (var popup in GetDismissiblePopups())
+        {
+            if (popup.IsOpen) return true;
+        }
+        return false;
+    }
+
+    private bool CloseDismissiblePopups(Popup? except = null)
+    {
+        bool closedAny = false;
+        foreach (var popup in GetDismissiblePopups())
+        {
+            if (ReferenceEquals(popup, except)) continue;
+            if (popup.IsOpen)
+            {
+                popup.IsOpen = false;
+                closedAny = true;
+            }
+        }
+        return closedAny;
+    }
+
+    private bool WasJustClosedOnTarget(Popup popup, long windowMs = 220) =>
+        ReferenceEquals(_lastClosedOnTargetPopup, popup)
+        && (Environment.TickCount64 - _lastClosedOnTargetTick) <= windowMs;
+
+    private void OnWindowDismissPopups(object? sender, EventArgs e)
+    {
+        CloseDismissiblePopups();
+    }
+
+    private void OnWindowSizeDismissPopups(object sender, SizeChangedEventArgs e)
+    {
+        if (IsLoaded) CloseDismissiblePopups();
+    }
+
+    private void OnThreadFilterMessage(ref MSG msg, ref bool handled)
+    {
+        if (handled || !IsLoaded) return;
+        if (!PopupDismissHelper.IsDismissMessage(msg.message, out bool lParamIsScreenCoords)) return;
+        if (!HasOpenDismissiblePopup()) return;
+        if (!PopupDismissHelper.TryGetMessageScreenPoint(in msg, lParamIsScreenCoords, out int screenX, out int screenY))
+            return;
+
+        bool isWheel = msg.message == PopupDismissHelper.WmMouseWheel;
+        bool targetWasClosedPopup = false;
+
+        foreach (var popup in GetDismissiblePopups())
+        {
+            if (!popup.IsOpen) continue;
+
+            bool insidePopup = PopupDismissHelper.IsScreenPointInsidePopup(popup, screenX, screenY);
+            bool isTogglePopup = IsToggleButtonPopup(popup);
+            bool insideToggleTarget = isTogglePopup
+                && popup.PlacementTarget is FrameworkElement toggleTarget
+                && PopupDismissHelper.IsScreenPointInsideElement(toggleTarget, screenX, screenY);
+
+            if (!PopupDismissHelper.ShouldDismissPopup(
+                    popup.IsOpen,
+                    insidePopup,
+                    isWheel,
+                    isTogglePopup,
+                    insideToggleTarget))
+            {
+                continue;
+            }
+
+            if (PopupDismissHelper.IsHwndOfPopup(popup, msg.hwnd))
+            {
+                targetWasClosedPopup = true;
+            }
+            popup.IsOpen = false;
+        }
+
+        if (targetWasClosedPopup)
+        {
+            handled = true;
+        }
+    }
+
+    private IntPtr OnMainWindowWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == PopupDismissHelper.WmParentNotify
+            && PopupDismissHelper.IsParentNotifyPointerOrMouseDown(wParam)
+            && HasOpenDismissiblePopup())
+        {
+            CloseDismissiblePopups();
+        }
+        return IntPtr.Zero;
+    }
+
     private void OnWindowActivated(object? sender, EventArgs e)
     {
         if (BrowseScreen.Visibility == Visibility.Visible) return;
-        if (!NoteTitleBox.IsKeyboardFocusWithin && !TextInputPopup.IsOpen)
+        if (!NoteTitleBox.IsKeyboardFocusWithin && !HasOpenDismissiblePopup())
         {
             FocusCanvasDelayed();
         }
@@ -393,6 +523,15 @@ public partial class MainWindow : Window
 
     private void OnPopupClosed(object? sender, EventArgs e)
     {
+        if (sender is Popup popup
+            && IsToggleButtonPopup(popup)
+            && popup.PlacementTarget is FrameworkElement target
+            && PopupDismissHelper.TryGetCursorScreenPoint(out int cx, out int cy)
+            && PopupDismissHelper.IsScreenPointInsideElement(target, cx, cy))
+        {
+            _lastClosedOnTargetPopup = popup;
+            _lastClosedOnTargetTick = Environment.TickCount64;
+        }
         FocusCanvasDelayed();
     }
 
@@ -403,7 +542,7 @@ public partial class MainWindow : Window
         {
             if (BrowseScreen.Visibility != Visibility.Visible
                 && !NoteTitleBox.IsKeyboardFocusWithin
-                && !TextInputPopup.IsOpen)
+                && !HasOpenDismissiblePopup())
             {
                 InkHost.FocusCanvas();
             }
@@ -576,7 +715,8 @@ public partial class MainWindow : Window
 
         if (alreadySelected)
         {
-            bool willOpen = !PenPopup.IsOpen;
+            bool willOpen = !PenPopup.IsOpen && !WasJustClosedOnTarget(PenPopup);
+            CloseDismissiblePopups(except: PenPopup);
             if (willOpen)
             {
                 _penSliderOpacityMode = false;
@@ -588,7 +728,8 @@ public partial class MainWindow : Window
         }
         else
         {
-            PenPopup.IsOpen = false;
+            _lastClosedOnTargetPopup = null;
+            CloseDismissiblePopups();
             FocusCanvasDelayed();
         }
     }
@@ -1732,7 +1873,9 @@ public partial class MainWindow : Window
 
     private void OnToggleSidebarPopup(object sender, RoutedEventArgs e)
     {
-        SidebarPopup.IsOpen = !SidebarPopup.IsOpen;
+        bool willOpen = !SidebarPopup.IsOpen && !WasJustClosedOnTarget(SidebarPopup);
+        CloseDismissiblePopups(except: SidebarPopup);
+        SidebarPopup.IsOpen = willOpen;
     }
 
     private void OnToggleActionsPopup(object sender, RoutedEventArgs e)
@@ -1820,6 +1963,7 @@ public partial class MainWindow : Window
 
     private void OnTogglePagesPaneClick(object sender, RoutedEventArgs e)
     {
+        CloseDismissiblePopups(except: PaperPopup);
         _pagesPaneVisible = !_pagesPaneVisible;
         UiMotion.AnimateSidebarVisibility(PagesSidebarBorder, _pagesPaneVisible, expandedWidth: 206);
         ButtonMotion.SetIsActive(BtnPagesPane, _pagesPaneVisible);
@@ -1828,14 +1972,22 @@ public partial class MainWindow : Window
 
     private void OnTogglePaperPopup(object sender, RoutedEventArgs e)
     {
-        SyncPaperPopupState();
-        PaperPopup.IsOpen = !PaperPopup.IsOpen;
+        bool willOpen = !PaperPopup.IsOpen && !WasJustClosedOnTarget(PaperPopup);
+        CloseDismissiblePopups(except: PaperPopup);
+        if (willOpen) SyncPaperPopupState();
+        PaperPopup.IsOpen = willOpen;
     }
 
-    private void OnToggleShapesPopup(object sender, RoutedEventArgs e) => ShapesPopup.IsOpen = !ShapesPopup.IsOpen;
+    private void OnToggleShapesPopup(object sender, RoutedEventArgs e)
+    {
+        bool willOpen = !ShapesPopup.IsOpen && !WasJustClosedOnTarget(ShapesPopup);
+        CloseDismissiblePopups(except: ShapesPopup);
+        ShapesPopup.IsOpen = willOpen;
+    }
 
     private void OnToggleRulerClick(object sender, RoutedEventArgs e)
     {
+        CloseDismissiblePopups();
         _rulerVisible = !_rulerVisible;
         InkHost.SetRulerVisible(_rulerVisible);
         SyncUiFromState();
@@ -1844,6 +1996,7 @@ public partial class MainWindow : Window
 
     private void OnSelectInkClick(object sender, RoutedEventArgs e)
     {
+        CloseDismissiblePopups();
         SetActiveToolMode(V2ToolMode.Pen);
         FocusCanvasDelayed();
     }
@@ -1856,10 +2009,14 @@ public partial class MainWindow : Window
 
         if (alreadyErasing)
         {
-            EraserPopup.IsOpen = !EraserPopup.IsOpen;
+            bool willOpen = !EraserPopup.IsOpen && !WasJustClosedOnTarget(EraserPopup);
+            CloseDismissiblePopups(except: EraserPopup);
+            EraserPopup.IsOpen = willOpen;
         }
         else
         {
+            _lastClosedOnTargetPopup = null;
+            CloseDismissiblePopups();
             FocusCanvasDelayed();
         }
     }
@@ -1894,10 +2051,14 @@ public partial class MainWindow : Window
 
         if (alreadySelecting)
         {
-            SelectPopup.IsOpen = !SelectPopup.IsOpen;
+            bool willOpen = !SelectPopup.IsOpen && !WasJustClosedOnTarget(SelectPopup);
+            CloseDismissiblePopups(except: SelectPopup);
+            SelectPopup.IsOpen = willOpen;
         }
         else
         {
+            _lastClosedOnTargetPopup = null;
+            CloseDismissiblePopups();
             FocusCanvasDelayed();
         }
     }
@@ -2015,6 +2176,13 @@ public partial class MainWindow : Window
 
     private async void OnSelectionRecognizeClick(object sender, RoutedEventArgs e)
     {
+        if (RecognizePopup.IsOpen || WasJustClosedOnTarget(RecognizePopup))
+        {
+            RecognizePopup.IsOpen = false;
+            return;
+        }
+
+        CloseDismissiblePopups(except: RecognizePopup);
         var dto = InkEngineDtos.DeserializePayload(InkHost.ExportSelectionJson());
         _recognizeSourceStrokes = dto.Strokes ?? [];
 
@@ -2106,6 +2274,7 @@ public partial class MainWindow : Window
 
     private void OnLaserpointClick(object sender, RoutedEventArgs e)
     {
+        CloseDismissiblePopups();
         SetActiveToolMode(V2ToolMode.Laserpoint);
         FocusCanvasDelayed();
     }
@@ -2421,6 +2590,7 @@ public partial class MainWindow : Window
 
     private void OnUndoClick(object sender, RoutedEventArgs e)
     {
+        CloseDismissiblePopups();
         InkHost.Undo();
         MarkDirty();
         RefreshUndoRedoButtons();
@@ -2430,6 +2600,7 @@ public partial class MainWindow : Window
 
     private void OnRedoClick(object sender, RoutedEventArgs e)
     {
+        CloseDismissiblePopups();
         InkHost.Redo();
         MarkDirty();
         RefreshUndoRedoButtons();
@@ -2455,6 +2626,7 @@ public partial class MainWindow : Window
 
     private async void OnSaveClick(object sender, RoutedEventArgs e)
     {
+        CloseDismissiblePopups();
         _hasUnsavedChanges = true;
         await SaveCurrentNoteAsync();
         FocusCanvasDelayed();
@@ -2783,7 +2955,7 @@ public partial class MainWindow : Window
 
     private async void OnGalleryClick(object sender, RoutedEventArgs e)
     {
-        SidebarPopup.IsOpen = false;
+        CloseDismissiblePopups();
         FlushAllPagesFromEngine();
         await SaveCurrentNoteAsync();
 
@@ -2859,11 +3031,15 @@ public partial class MainWindow : Window
         }
         if (TextInputPopup.IsOpen || NoteTitleBox.IsKeyboardFocusWithin || RecognizePopup.IsOpen || RecognizedResultBox.IsKeyboardFocusWithin)
         {
-            if (e.Key == Key.Escape && RecognizePopup.IsOpen)
+            if (e.Key == Key.Escape && CloseDismissiblePopups())
             {
-                RecognizePopup.IsOpen = false;
                 e.Handled = true;
             }
+            return;
+        }
+        if (e.Key == Key.Escape && CloseDismissiblePopups())
+        {
+            e.Handled = true;
             return;
         }
         if (HandleCanvasShortcutKey(e.Key, Keyboard.Modifiers))
@@ -2961,6 +3137,10 @@ public partial class MainWindow : Window
                 }
                 return false;
             case Key.Escape:
+                if (CloseDismissiblePopups())
+                {
+                    return true;
+                }
                 if (_hasActiveSelection || IsSelectMode(_activeTool))
                 {
                     InkHost.ClearSelection();
@@ -2981,6 +3161,10 @@ public partial class MainWindow : Window
 
     private void OnWindowClosing(object? sender, CancelEventArgs e)
     {
+        ComponentDispatcher.ThreadFilterMessage -= OnThreadFilterMessage;
+        _mainHwndSource?.RemoveHook(OnMainWindowWndProc);
+        _mainHwndSource = null;
+        CloseDismissiblePopups();
         _pdfLoadCts?.Cancel();
         _pdfLoadCts?.Dispose();
         _updateCts?.Cancel();

@@ -326,11 +326,16 @@ public static class VectorPdfExporter
             case ShapeKind.Line:
             case ShapeKind.LineDashed:
             case ShapeKind.LineDashDot:
-            case ShapeKind.Arrow:
-            case ShapeKind.ArrowDouble:
             case ShapeKind.LineCircleEnd:
                 sb.AppendFormat(CultureInfo.InvariantCulture, "{0:0.##} {1:0.##} m {2:0.##} {3:0.##} l S ", x0, y0, x1, y1);
                 break;
+
+            case ShapeKind.Arrow:
+            case ShapeKind.ArrowDouble:
+            {
+                AppendVectorArrow(sb, x0, y0, x1, y1, sw, shape.ShapeKind == ShapeKind.ArrowDouble);
+                break;
+            }
 
             case ShapeKind.Circle:
             case ShapeKind.Ellipse:
@@ -401,6 +406,86 @@ public static class VectorPdfExporter
         }
 
         sb.AppendLine("Q");
+    }
+
+    private static void AppendVectorArrow(StringBuilder sb, float x0, float y0, float x1, float y1, float sw, bool doubleHeaded)
+    {
+        float dx = x1 - x0;
+        float dy = y1 - y0;
+        float len = MathF.Sqrt(dx * dx + dy * dy);
+        if (len < 1f) return;
+
+        float ux = dx / len;
+        float uy = dy / len;
+        float nx = -uy;
+        float ny = ux;
+        float hw = Math.Max(0.4f, sw * 0.5f);
+        float desiredHeadLen = Math.Clamp(sw * 4.0f, 9.0f, 39.0f);
+        float desiredHeadW = Math.Max(desiredHeadLen * 0.50f, hw * 2.1f);
+
+        if (!doubleHeaded)
+        {
+            float headLen = Math.Min(desiredHeadLen, len);
+            float scale = Math.Clamp(headLen / desiredHeadLen, 0.45f, 1.0f);
+            float headW = Math.Max(desiredHeadW * scale, hw * 1.35f);
+            float bx = x1 - ux * headLen;
+            float by = y1 - uy * headLen;
+
+            if (len <= headLen + 0.5f)
+            {
+                AppendPolygonPdf(sb, [(x1, y1), (bx + nx * headW, by + ny * headW), (bx - nx * headW, by - ny * headW)], "f");
+                return;
+            }
+
+            AppendPolygonPdf(sb,
+            [
+                (x0 + nx * hw, y0 + ny * hw),
+                (bx + nx * hw, by + ny * hw),
+                (bx + nx * headW, by + ny * headW),
+                (x1, y1),
+                (bx - nx * headW, by - ny * headW),
+                (bx - nx * hw, by - ny * hw),
+                (x0 - nx * hw, y0 - ny * hw)
+            ], "f");
+            return;
+        }
+
+        float dHeadLen = Math.Min(desiredHeadLen, len * 0.48f);
+        float dScale = Math.Clamp(dHeadLen / desiredHeadLen, 0.45f, 1.0f);
+        float dHeadW = Math.Max(desiredHeadW * dScale, hw * 1.35f);
+
+        if (len <= dHeadLen * 2.0f + 0.5f)
+        {
+            float mx = (x0 + x1) * 0.5f;
+            float my = (y0 + y1) * 0.5f;
+            AppendPolygonPdf(sb,
+            [
+                (x0, y0),
+                (mx + nx * dHeadW, my + ny * dHeadW),
+                (x1, y1),
+                (mx - nx * dHeadW, my - ny * dHeadW)
+            ], "f");
+            return;
+        }
+
+        float b0x = x0 + ux * dHeadLen;
+        float b0y = y0 + uy * dHeadLen;
+        float b1x = x1 - ux * dHeadLen;
+        float b1y = y1 - uy * dHeadLen;
+
+        AppendPolygonPdf(sb,
+        [
+            (x0, y0),
+            (b0x + nx * dHeadW, b0y + ny * dHeadW),
+            (b0x + nx * hw, b0y + ny * hw),
+            (b1x + nx * hw, b1y + ny * hw),
+            (b1x + nx * dHeadW, b1y + ny * dHeadW),
+            (x1, y1),
+            (b1x - nx * dHeadW, b1y - ny * dHeadW),
+            (b1x - nx * hw, b1y - ny * hw),
+            (b0x - nx * hw, b0y - ny * hw),
+            (b0x - nx * dHeadW, b0y - ny * dHeadW)
+        ], "f");
     }
 
     private static void AppendPolygonPdf(StringBuilder sb, (float X, float Y)[] pts, string op)
