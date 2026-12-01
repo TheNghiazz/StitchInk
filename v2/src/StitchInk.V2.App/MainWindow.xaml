@@ -306,10 +306,154 @@
                 </ScrollViewer>
             </Border>
 
-            <controls:InkCanvasHost x:Name="InkHost"
-                                    Grid.Column="1"
-                                    HorizontalAlignment="Stretch"
-                                    VerticalAlignment="Stretch" />
+            <Grid Grid.Column="1">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition x:Name="PrimaryCanvasColumn" Width="*" MinWidth="260" />
+                    <ColumnDefinition x:Name="SplitGridSplitterColumn" Width="Auto" />
+                    <ColumnDefinition x:Name="SecondaryCanvasColumn" Width="0" MinWidth="0" />
+                </Grid.ColumnDefinitions>
+
+                <Border x:Name="PrimaryPaneBorder" Grid.Column="0" Background="#F0F0F0">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+
+                        <Border x:Name="PrimaryFocusBar"
+                                Grid.Row="0"
+                                Height="2.5"
+                                Background="#0B5CAD"
+                                Visibility="Collapsed" />
+
+                        <controls:InkCanvasHost x:Name="InkHost"
+                                                Grid.Row="1"
+                                                HorizontalAlignment="Stretch"
+                                                VerticalAlignment="Stretch" />
+                    </Grid>
+                </Border>
+
+                <GridSplitter x:Name="SplitCanvasSplitter"
+                              Grid.Column="1"
+                              Width="5"
+                              HorizontalAlignment="Center"
+                              VerticalAlignment="Stretch"
+                              Background="#CBD5E1"
+                              ResizeBehavior="PreviousAndNext"
+                              ResizeDirection="Columns"
+                              Cursor="SizeWE"
+                              Focusable="False"
+                              Visibility="Collapsed" />
+
+                <Border x:Name="SecondaryPaneBorder"
+                        Grid.Column="2"
+                        Visibility="Collapsed"
+                        Background="#F0F0F0">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="34" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+
+                        <Grid Grid.Row="0">
+                            <Border Background="#FFFFFF"
+                                    BorderBrush="#E2E8F0"
+                                    BorderThickness="0,0,0,1"
+                                    Padding="10,0">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+
+                                    <ComboBox x:Name="SecondaryNotePicker"
+                                              Grid.Column="0"
+                                              Style="{StaticResource SettingsComboBox}"
+                                              Height="25"
+                                              MinWidth="90"
+                                              MaxWidth="220"
+                                              HorizontalAlignment="Left"
+                                              VerticalAlignment="Center"
+                                              FontSize="12"
+                                              Padding="8,0,24,0"
+                                              Focusable="False"
+                                              ClipToBounds="True"
+                                              SelectedValuePath="NoteId"
+                                              ToolTip="Chọn ghi chú cho khung phải"
+                                              SelectionChanged="OnSecondaryNotePickerSelectionChanged">
+                                        <ComboBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <TextBlock Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                                            </DataTemplate>
+                                        </ComboBox.ItemTemplate>
+                                    </ComboBox>
+
+                                    <StackPanel Grid.Column="1"
+                                                Orientation="Horizontal"
+                                                VerticalAlignment="Center"
+                                                Margin="8,0,0,0">
+                                        <TextBlock x:Name="SecondaryPageCounterText"
+                                                   Text="(1/1)"
+                                                   Foreground="#64748B"
+                                                   FontSize="12"
+                                                   FontWeight="Medium"
+                                                   VerticalAlignment="Center"
+                                                   Margin="0,0,6,0" />
+                                        <Button x:Name="BtnSecondaryUndo"
+                                                Style="{StaticResource StudioToolBtn}"
+                                                Width="26"
+                                                Height="26"
+                                                Padding="0"
+                                                Margin="1,0"
+                                                ToolTip="Hoàn tác ghi chú phụ"
+                                                Click="OnSecondaryUndoClick">
+                                            <Path Width="13" Height="13" Stretch="Uniform"
+                                                  Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                  Data="{StaticResource IconUndo}" />
+                                        </Button>
+                                        <Button x:Name="BtnSecondaryRedo"
+                                                Style="{StaticResource StudioToolBtn}"
+                                                Width="26"
+                                                Height="26"
+                                                Padding="0"
+                                                Margin="1,0"
+                                                ToolTip="Làm lại ghi chú phụ"
+                                                Click="OnSecondaryRedoClick">
+                                            <Path Width="13" Height="13" Stretch="Uniform"
+                                                  Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                  Data="{StaticResource IconRedo}" />
+                                        </Button>
+                                        <Button x:Name="BtnCloseSplit"
+                                                Style="{StaticResource StudioToolBtn}"
+                                                Width="26"
+                                                Height="26"
+                                                Padding="0"
+                                                Margin="3,0,0,0"
+                                                ToolTip="Đóng"
+                                                Click="OnCloseSplitClick">
+                                            <Path Width="10" Height="10" Stretch="Uniform"
+                                                  Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                  Data="{StaticResource IconClose}" />
+                                        </Button>
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+
+                            <Border x:Name="SecondaryFocusBar"
+                                    Height="2.5"
+                                    VerticalAlignment="Top"
+                                    Background="#E2E8F0"
+                                    Visibility="Collapsed"
+                                    IsHitTestVisible="False" />
+                        </Grid>
+
+                        <controls:InkCanvasHost x:Name="SecondaryInkHost"
+                                                Grid.Row="1"
+                                                HorizontalAlignment="Stretch"
+                                                VerticalAlignment="Stretch" />
+                    </Grid>
+                </Border>
+            </Grid>
         </Grid>
         </Grid>
 

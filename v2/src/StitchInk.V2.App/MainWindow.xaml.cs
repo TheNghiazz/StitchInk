@@ -92,6 +92,18 @@ public partial class MainWindow : Window
 
     private sealed record ShapeGridDescriptor(bool IsText, ShapeKind Kind, bool Filled, string Label);
     private sealed record PaperPresetDescriptor(string Key, string Label, PaperPattern Pattern, float SpacingMm, bool BlueAccent);
+    private sealed record SecondaryNoteChoice(Guid NoteId, string Title);
+    private sealed record ShutdownPaneSnapshot(DocumentBundleStore Store, DocumentManifest Manifest, List<PageModel> DirtyPages);
+
+    private static readonly SolidColorBrush ActivePaneFocusBrush = CreateFrozenBrush(0x0B, 0x5C, 0xAD);
+    private static readonly SolidColorBrush InactivePaneFocusBrush = CreateFrozenBrush(0xE2, 0xE8, 0xF0);
+
+    private static SolidColorBrush CreateFrozenBrush(byte r, byte g, byte b)
+    {
+        var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
+        brush.Freeze();
+        return brush;
+    }
 
     private readonly string _appDataRoot;
     private readonly AppSettingsStore _settingsStore;
@@ -121,6 +133,26 @@ public partial class MainWindow : Window
 
     private readonly DirtyPageTracker _dirtyPages = new();
     private readonly NoteTabManager _tabManager = new();
+    private DocumentBundleStore? _secondaryStore;
+    private DocumentManifest? _secondaryManifest;
+    private readonly List<PageModel> _secondaryPages = [];
+    private readonly HashSet<int> _secondaryUploadedPdfPages = [];
+    private readonly DirtyPageTracker _secondaryDirtyPages = new();
+    private int _secondaryCurrentPageIndex;
+    private bool _secondaryHasUnsavedChanges;
+    private bool _secondaryIsSaving;
+    private Task? _secondaryActiveSaveTask;
+    private CancellationTokenSource? _secondaryPdfLoadCts;
+    private bool _suppressSecondaryPickerEvents;
+    private bool _secondaryEngineNeedsReload;
+    private bool _secondaryIsAppendingPage;
+    private DateTime _lastSecondaryAutoAppendUtc = DateTime.MinValue;
+    private bool _pendingTextForSecondary;
+    private bool _primaryHasActiveSelection;
+    private bool _secondaryHasActiveSelection;
+    private bool _isTogglingSplit;
+    private bool _isSwitchingSecondary;
+
     private int _activePresetIndex;
     private int _lastAnimatedPresetIndex = -1;
     private int _currentPageIndex;
@@ -150,12 +182,26 @@ public partial class MainWindow : Window
     private CancellationTokenSource? _pdfLoadCts;
     private string? _selectionClipboardJson;
     private int _pasteCountSinceCopy;
-    private bool _hasActiveSelection;
     private List<RustInkStrokeDto> _recognizeSourceStrokes = [];
     private HwndSource? _mainHwndSource;
     private Popup? _lastClosedOnTargetPopup;
     private long _lastClosedOnTargetTick;
     private bool _suppressSettingsDismissForDialog;
+
+    private bool HasAnyActiveSelection =>
+        _primaryHasActiveSelection || (_tabManager.IsSplitEnabled && _secondaryHasActiveSelection);
+
+    private bool IsSecondaryPaneActive =>
+        _tabManager.IsSplitEnabled
+        && _tabManager.ActivePane == SplitPaneTarget.Secondary
+        && SecondaryInkHost.IsEngineReady;
+
+    private InkCanvasHost ActiveInkHost => IsSecondaryPaneActive ? SecondaryInkHost : InkHost;
+
+    private InkCanvasHost SelectionInkHost =>
+        _tabManager.IsSplitEnabled && _secondaryHasActiveSelection && SecondaryInkHost.IsEngineReady
+            ? SecondaryInkHost
+            : InkHost;
 
     private PenProfile ActivePen
     {
@@ -199,11 +245,26 @@ public partial class MainWindow : Window
         InkHost.SceneChanged += OnEngineSceneChanged;
         InkHost.ActivePageChanged += OnEngineActivePageChanged;
         InkHost.AutoAppendPageRequested += OnAutoAppendPageRequested;
-        InkHost.TextInsertRequested += OnTextInsertRequested;
+        InkHost.TextInsertRequested += req => OnTextInsertRequestedForPane(req, forSecondary: false);
         InkHost.ZoomChanged += OnEngineZoomChanged;
         InkHost.SelectionChanged += OnEngineSelectionChanged;
         InkHost.EraseCompleted += OnEngineEraseCompleted;
         InkHost.AcceleratorKeyDown += HandleCanvasShortcutKey;
+
+        SecondaryInkHost.SceneChanged += OnSecondaryEngineSceneChanged;
+        SecondaryInkHost.ActivePageChanged += OnSecondaryEngineActivePageChanged;
+        SecondaryInkHost.AutoAppendPageRequested += OnSecondaryAutoAppendPageRequested;
+        SecondaryInkHost.TextInsertRequested += req => OnTextInsertRequestedForPane(req, forSecondary: true);
+        SecondaryInkHost.SelectionChanged += OnSecondaryEngineSelectionChanged;
+        SecondaryInkHost.EraseCompleted += OnEngineEraseCompleted;
+        SecondaryInkHost.AcceleratorKeyDown += HandleCanvasShortcutKey;
+        SecondaryInkHost.Loaded += OnSecondaryInkHostLoaded;
+
+        PrimaryPaneBorder.PreviewMouseDown += (_, _) => SetActivePaneTarget(SplitPaneTarget.Primary);
+        SecondaryPaneBorder.PreviewMouseDown += (_, _) => SetActivePaneTarget(SplitPaneTarget.Secondary);
+        InkHost.GotKeyboardFocus += (_, _) => SetActivePaneTarget(SplitPaneTarget.Primary);
+        SecondaryInkHost.GotKeyboardFocus += (_, _) => SetActivePaneTarget(SplitPaneTarget.Secondary);
+
         Loaded += OnWindowLoaded;
         Deactivated += OnWindowDismissPopups;
         LocationChanged += OnWindowDismissPopups;
@@ -238,7 +299,9 @@ public partial class MainWindow : Window
         {
             _autoSaveTimer.Stop();
             if (_isClosing) return;
-            if (IdleDeferralPolicy.EvaluateAutoSaveTick(InkHost.IsInteracting) == AutoSaveTickAction.DeferInteracting)
+            bool isInteracting = InkHost.IsInteracting
+                || (_tabManager.IsSplitEnabled && SecondaryInkHost.IsInteracting);
+            if (IdleDeferralPolicy.EvaluateAutoSaveTick(isInteracting) == AutoSaveTickAction.DeferInteracting)
             {
                 _autoSaveTimer.Interval = TimeSpan.FromSeconds(IdleDeferralPolicy.AutoSaveDeferSeconds);
                 _autoSaveTimer.Start();
@@ -247,6 +310,10 @@ public partial class MainWindow : Window
 
             _autoSaveTimer.Interval = IdleDeferralPolicy.GetNormalAutoSaveInterval(_appSettings.AutoSaveIntervalSeconds);
             await SaveCurrentNoteAsync();
+            if (!_isClosing && _tabManager.IsSplitEnabled && _secondaryHasUnsavedChanges)
+            {
+                await SaveSecondaryNoteAsync();
+            }
         };
 
         _thumbRefreshTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(IdleDeferralPolicy.ThumbnailIdleMs) };
@@ -473,6 +540,10 @@ public partial class MainWindow : Window
                 _dirtyPages.MarkAllDirty(_pages.Count);
             _hasUnsavedChanges = true;
             await SaveCurrentNoteAsync();
+            if (_tabManager.IsSplitEnabled && _secondaryHasUnsavedChanges)
+            {
+                await SaveSecondaryNoteAsync();
+            }
             if (_isClosing) return;
 
             AutoUpdateService.LaunchUpdaterAndRestart(payloadDir);
@@ -579,6 +650,19 @@ public partial class MainWindow : Window
     private void OnThreadFilterMessage(ref MSG msg, ref bool handled)
     {
         if (_isClosing || handled || !IsLoaded || _suppressSettingsDismissForDialog) return;
+
+        if (_tabManager.IsSplitEnabled && IsCanvasActivationMessage(msg.message))
+        {
+            if (InkHost.IsEngineReady && msg.hwnd == InkHost.Handle)
+            {
+                SetActivePaneTarget(SplitPaneTarget.Primary);
+            }
+            else if (SecondaryInkHost.IsEngineReady && msg.hwnd == SecondaryInkHost.Handle)
+            {
+                SetActivePaneTarget(SplitPaneTarget.Secondary);
+            }
+        }
+
         if (!PopupDismissHelper.IsDismissMessage(msg.message, out bool lParamIsScreenCoords)) return;
         if (!HasOpenDismissiblePopup()) return;
         if (!PopupDismissHelper.TryGetMessageScreenPoint(in msg, lParamIsScreenCoords, out int screenX, out int screenY))
@@ -659,6 +743,48 @@ public partial class MainWindow : Window
         FocusCanvasDelayed();
     }
 
+    private static bool IsCanvasActivationMessage(int message) =>
+        message is PopupDismissHelper.WmPointerDown
+            or PopupDismissHelper.WmLButtonDown
+            or PopupDismissHelper.WmRButtonDown
+            or PopupDismissHelper.WmMButtonDown
+            or PopupDismissHelper.WmMouseWheel;
+
+    private void SetActivePaneTarget(SplitPaneTarget pane)
+    {
+        if (!_tabManager.IsSplitEnabled)
+        {
+            if (_tabManager.ActivePane != SplitPaneTarget.Primary)
+            {
+                _tabManager.SetActivePane(SplitPaneTarget.Primary);
+            }
+            UpdateSplitFocusVisuals();
+            return;
+        }
+
+        if (_tabManager.ActivePane == pane && PrimaryFocusBar.Visibility == Visibility.Visible)
+            return;
+
+        _tabManager.SetActivePane(pane);
+        UpdateSplitFocusVisuals();
+    }
+
+    private void UpdateSplitFocusVisuals()
+    {
+        if (!_tabManager.IsSplitEnabled)
+        {
+            PrimaryFocusBar.Visibility = Visibility.Collapsed;
+            SecondaryFocusBar.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        PrimaryFocusBar.Visibility = Visibility.Visible;
+        SecondaryFocusBar.Visibility = Visibility.Visible;
+        bool primaryActive = _tabManager.ActivePane == SplitPaneTarget.Primary;
+        PrimaryFocusBar.Background = primaryActive ? ActivePaneFocusBrush : InactivePaneFocusBrush;
+        SecondaryFocusBar.Background = primaryActive ? InactivePaneFocusBrush : ActivePaneFocusBrush;
+    }
+
     private void FocusCanvasDelayed()
     {
         if (_isClosing || !IsLoaded || BrowseScreen.Visibility == Visibility.Visible) return;
@@ -667,9 +793,10 @@ public partial class MainWindow : Window
             if (!_isClosing
                 && BrowseScreen.Visibility != Visibility.Visible
                 && !NoteTitleBox.IsKeyboardFocusWithin
+                && !SecondaryNotePicker.IsDropDownOpen
                 && !HasOpenDismissiblePopup())
             {
-                InkHost.FocusCanvas();
+                ActiveInkHost.FocusCanvas();
             }
         });
     }
@@ -1400,6 +1527,36 @@ public partial class MainWindow : Window
         _tabManager.OpenOrActivate(manifest.Id, manifest.Title);
         _tabManager.SetDirty(manifest.Id, false);
         RebuildNoteTabStrip();
+        if (_tabManager.IsSplitEnabled)
+        {
+            RefreshSecondaryNotePicker();
+        }
+    }
+
+    private async Task<(DocumentBundleStore Store, DocumentManifest Manifest, List<PageModel> Pages)?> LoadNoteBundleAsync(Guid noteId)
+    {
+        string bundleDir = IOPath.Combine(_workspaceRoot, $"{noteId:N}.inknote");
+        var store = new DocumentBundleStore(bundleDir);
+        var manifest = await store.LoadManifestAsync();
+        if (_isClosing || manifest is null) return null;
+
+        var loadedPages = new List<PageModel>();
+        foreach (var pageId in manifest.PageOrder)
+        {
+            var loaded = await store.LoadPageAsync(pageId);
+            if (_isClosing) return null;
+            if (loaded is not null) loadedPages.Add(loaded);
+        }
+
+        if (loadedPages.Count == 0)
+        {
+            var fallback = new PageModel { Paper = new PaperConfig() };
+            fallback.Layers.Add(new LayerNode { Name = "Ink Layer", Order = 0 });
+            manifest.PageOrder.Add(fallback.Id);
+            loadedPages.Add(fallback);
+        }
+
+        return (store, manifest, loadedPages);
     }
 
     private async Task OpenNoteByIdAsync(Guid noteId)
@@ -1407,40 +1564,35 @@ public partial class MainWindow : Window
         await SaveCurrentNoteAsync();
         if (_isClosing) return;
 
-        string bundleDir = IOPath.Combine(_workspaceRoot, $"{noteId:N}.inknote");
-        var store = new DocumentBundleStore(bundleDir);
-        var manifest = await store.LoadManifestAsync();
+        Guid? swapToSecondaryId = null;
+        if (_tabManager.IsSplitEnabled && _secondaryManifest is not null && _secondaryManifest.Id == noteId)
+        {
+            await SaveSecondaryNoteAsync();
+            if (_isClosing) return;
+            if (_manifest is not null && _manifest.Id != noteId)
+            {
+                swapToSecondaryId = _manifest.Id;
+            }
+        }
+
+        var bundle = await LoadNoteBundleAsync(noteId);
         if (_isClosing) return;
-        if (manifest is null)
+        if (bundle is null)
         {
             await CreateNewNoteAsync("Ghi chú mới");
             return;
         }
 
-        var loadedPages = new List<PageModel>();
-        foreach (var pageId in manifest.PageOrder)
-        {
-            var loaded = await store.LoadPageAsync(pageId);
-            if (_isClosing) return;
-            if (loaded is not null) loadedPages.Add(loaded);
-        }
-
+        var (store, manifest, loadedPages) = bundle.Value;
         _pages.Clear();
         _pages.AddRange(loadedPages);
-
-        if (_pages.Count == 0)
-        {
-            var fallback = new PageModel { Paper = new PaperConfig() };
-            fallback.Layers.Add(new LayerNode { Name = "Ink Layer", Order = 0 });
-            manifest.PageOrder.Add(fallback.Id);
-            _pages.Add(fallback);
-        }
 
         _store = store;
         _manifest = manifest;
         _currentPageIndex = 0;
         _hasUnsavedChanges = false;
         _dirtyPages.Clear();
+        _primaryHasActiveSelection = false;
 
         LoadAllPagesIntoEngine();
         _dirtyPages.Clear();
@@ -1449,6 +1601,56 @@ public partial class MainWindow : Window
         _tabManager.SetDirty(manifest.Id, false);
         RebuildNoteTabStrip();
         await EnsureVisiblePdfBackgroundsAsync(0);
+
+        if (_isClosing) return;
+
+        if (swapToSecondaryId is { } prevPrimaryId)
+        {
+            await OpenSecondaryNoteByIdAsync(prevPrimaryId);
+        }
+        else if (_tabManager.IsSplitEnabled)
+        {
+            RefreshSecondaryNotePicker();
+        }
+    }
+
+    private async Task OpenSecondaryNoteByIdAsync(Guid noteId)
+    {
+        await SaveSecondaryNoteAsync();
+        if (_isClosing) return;
+
+        CancelSecondaryPdfLoad();
+
+        var bundle = await LoadNoteBundleAsync(noteId);
+        if (_isClosing) return;
+        if (bundle is null)
+        {
+            Guid fallbackId = await CreateSecondaryFallbackNoteAsync("Ghi chú 2");
+            if (_isClosing) return;
+            bundle = await LoadNoteBundleAsync(fallbackId);
+            if (_isClosing || bundle is null) return;
+        }
+
+        var (store, manifest, loadedPages) = bundle.Value;
+        _secondaryPages.Clear();
+        _secondaryPages.AddRange(loadedPages);
+
+        _secondaryStore = store;
+        _secondaryManifest = manifest;
+        _secondaryCurrentPageIndex = 0;
+        _secondaryHasUnsavedChanges = false;
+        _secondaryDirtyPages.Clear();
+        _secondaryHasActiveSelection = false;
+
+        LoadAllPagesIntoSecondaryEngine();
+        _secondaryDirtyPages.Clear();
+        UpdateSecondaryHeaderUi();
+        _tabManager.EnsureBackgroundTab(manifest.Id, manifest.Title);
+        _tabManager.SetDirty(manifest.Id, false);
+        _tabManager.EnableSplit(manifest.Id);
+        RefreshSecondaryNotePicker();
+        RebuildNoteTabStrip();
+        await EnsureSecondaryVisiblePdfBackgroundsAsync(0);
     }
 
     private void LoadAllPagesIntoEngine()
@@ -1457,18 +1659,71 @@ public partial class MainWindow : Window
         _pageThumbPdfBg.Clear();
         if (_pages.Count == 0 || !InkHost.IsEngineReady) return;
 
-        var papers = _pages.Select(p => p.Paper).ToList();
-        InkHost.SetPages(papers);
-
-        for (int i = 0; i < _pages.Count; i++)
-        {
-            string json = InkEngineDtos.PageToRustPayloadJson(_pages[i]);
-            InkHost.LoadPageJson(i, json);
-        }
-
-        InkHost.ResetCamera();
+        LoadPagesIntoHost(InkHost, _pages);
         RefreshUndoRedoButtons();
         RebuildPagesSidebar();
+    }
+
+    private void LoadAllPagesIntoSecondaryEngine()
+    {
+        _secondaryUploadedPdfPages.Clear();
+        if (_secondaryPages.Count == 0)
+        {
+            SetSecondaryEngineNeedsReload(false);
+            return;
+        }
+        if (!SecondaryInkHost.IsEngineReady)
+        {
+            SetSecondaryEngineNeedsReload(true);
+            return;
+        }
+
+        SetSecondaryEngineNeedsReload(false);
+        LoadPagesIntoHost(SecondaryInkHost, _secondaryPages);
+        ApplyToolsToHost(SecondaryInkHost);
+        ApplyInteractionSettingsToHost(SecondaryInkHost);
+        RefreshSecondaryUndoRedoButtons();
+    }
+
+    private static void LoadPagesIntoHost(InkCanvasHost host, IReadOnlyList<PageModel> pages)
+    {
+        var papers = pages.Select(p => p.Paper).ToList();
+        host.SetPages(papers);
+
+        for (int i = 0; i < pages.Count; i++)
+        {
+            string json = InkEngineDtos.PageToRustPayloadJson(pages[i]);
+            host.LoadPageJson(i, json);
+        }
+
+        host.ResetCamera();
+    }
+
+    private void SetSecondaryEngineNeedsReload(bool needed)
+    {
+        if (_secondaryEngineNeedsReload == needed) return;
+        _secondaryEngineNeedsReload = needed;
+        if (needed)
+        {
+            SecondaryInkHost.LayoutUpdated += OnSecondaryInkHostLayoutUpdated;
+        }
+        else
+        {
+            SecondaryInkHost.LayoutUpdated -= OnSecondaryInkHostLayoutUpdated;
+        }
+    }
+
+    private void OnSecondaryInkHostLoaded(object sender, RoutedEventArgs e) => FlushPendingSecondaryEngineLoad();
+
+    private void OnSecondaryInkHostLayoutUpdated(object? sender, EventArgs e) => FlushPendingSecondaryEngineLoad();
+
+    private async void FlushPendingSecondaryEngineLoad()
+    {
+        if (_isClosing || !_tabManager.IsSplitEnabled || !_secondaryEngineNeedsReload || !SecondaryInkHost.IsEngineReady)
+            return;
+
+        LoadAllPagesIntoSecondaryEngine();
+        await EnsureSecondaryVisiblePdfBackgroundsAsync(_secondaryCurrentPageIndex);
     }
 
     private void RebuildPagesSidebar()
@@ -1630,45 +1885,100 @@ public partial class MainWindow : Window
         var cts = new CancellationTokenSource();
         _pdfLoadCts = cts;
 
+        await LoadVisiblePdfBackgroundsForPaneAsync(
+            _store,
+            () => _store,
+            InkHost,
+            _pages,
+            _uploadedPdfPages,
+            cts.Token,
+            centerPageIndex,
+            (idx, rendered) =>
+            {
+                var bgBmp = BitmapSource.Create(
+                    rendered.Width,
+                    rendered.Height,
+                    96,
+                    96,
+                    PixelFormats.Pbgra32,
+                    null,
+                    rendered.BgraPixels,
+                    rendered.Width * 4);
+                bgBmp.Freeze();
+                _pageThumbPdfBg[idx] = bgBmp;
+                UpdateSinglePageThumbnailVisual(idx);
+            });
+    }
+
+    private async Task EnsureSecondaryVisiblePdfBackgroundsAsync(int centerPageIndex)
+    {
+        if (!_tabManager.IsSplitEnabled || _secondaryStore is null || !SecondaryInkHost.IsEngineReady || _secondaryPages.Count == 0)
+            return;
+
+        _secondaryPdfLoadCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _secondaryPdfLoadCts = cts;
+
+        await LoadVisiblePdfBackgroundsForPaneAsync(
+            _secondaryStore,
+            () => _secondaryStore,
+            SecondaryInkHost,
+            _secondaryPages,
+            _secondaryUploadedPdfPages,
+            cts.Token,
+            centerPageIndex,
+            onPageUploaded: null);
+    }
+
+    private void CancelSecondaryPdfLoad()
+    {
+        _secondaryPdfLoadCts?.Cancel();
+        _secondaryPdfLoadCts?.Dispose();
+        _secondaryPdfLoadCts = null;
+    }
+
+    private async Task LoadVisiblePdfBackgroundsForPaneAsync(
+        DocumentBundleStore expectedStore,
+        Func<DocumentBundleStore?> getCurrentStore,
+        InkCanvasHost host,
+        IReadOnlyList<PageModel> pages,
+        HashSet<int> uploadedPages,
+        CancellationToken ct,
+        int centerPageIndex,
+        Action<int, RenderedPdfBitmap>? onPageUploaded)
+    {
         int start = Math.Max(0, centerPageIndex - 1);
-        int end = Math.Min(_pages.Count - 1, centerPageIndex + 2);
+        int end = Math.Min(pages.Count - 1, centerPageIndex + 2);
 
         for (int idx = start; idx <= end; idx++)
         {
-            if (cts.IsCancellationRequested || idx >= _pages.Count) return;
-            if (_uploadedPdfPages.Contains(idx)) continue;
+            if (ct.IsCancellationRequested || idx >= pages.Count || !ReferenceEquals(getCurrentStore(), expectedStore))
+                return;
+            if (uploadedPages.Contains(idx)) continue;
 
-            var page = _pages[idx];
+            var page = pages[idx];
             var pdfEntity = page.Entities.OfType<PdfPageEntity>().FirstOrDefault();
             if (pdfEntity is null || string.IsNullOrWhiteSpace(pdfEntity.PdfAssetSha256))
                 continue;
 
-            string pdfPath = _store.GetAssetPath(pdfEntity.PdfAssetSha256, ".pdf");
+            string pdfPath = expectedStore.GetAssetPath(pdfEntity.PdfAssetSha256, ".pdf");
             if (!File.Exists(pdfPath)) continue;
 
             try
             {
                 var (logicalW, logicalH) = page.Paper.GetLogicalSize();
                 var rendered = await _pdfService.RenderPageBgraAsync(
-                    pdfPath, pdfEntity.PdfPageIndex, logicalW, logicalH, cts.Token);
+                    pdfPath, pdfEntity.PdfPageIndex, logicalW, logicalH, ct);
 
-                if (rendered is not null && !cts.IsCancellationRequested && idx < _pages.Count && InkHost.IsEngineReady)
+                if (rendered is not null
+                    && !ct.IsCancellationRequested
+                    && ReferenceEquals(getCurrentStore(), expectedStore)
+                    && idx < pages.Count
+                    && host.IsEngineReady)
                 {
-                    InkHost.SetPageBackgroundBgra(idx, rendered.BgraPixels, rendered.Width, rendered.Height);
-                    _uploadedPdfPages.Add(idx);
-
-                    var bgBmp = BitmapSource.Create(
-                        rendered.Width,
-                        rendered.Height,
-                        96,
-                        96,
-                        PixelFormats.Pbgra32,
-                        null,
-                        rendered.BgraPixels,
-                        rendered.Width * 4);
-                    bgBmp.Freeze();
-                    _pageThumbPdfBg[idx] = bgBmp;
-                    UpdateSinglePageThumbnailVisual(idx);
+                    host.SetPageBackgroundBgra(idx, rendered.BgraPixels, rendered.Width, rendered.Height);
+                    uploadedPages.Add(idx);
+                    onPageUploaded?.Invoke(idx, rendered);
                 }
             }
             catch (OperationCanceledException)
@@ -1692,16 +2002,25 @@ public partial class MainWindow : Window
         }
     }
 
-    private IReadOnlyList<int> FlushDirtyPagesFromEngine()
+    private IReadOnlyList<int> FlushDirtyPagesFromEngine() =>
+        FlushDirtyPagesFromHost(InkHost, _pages, _dirtyPages);
+
+    private IReadOnlyList<int> FlushSecondaryDirtyPagesFromEngine() =>
+        FlushDirtyPagesFromHost(SecondaryInkHost, _secondaryPages, _secondaryDirtyPages);
+
+    private static IReadOnlyList<int> FlushDirtyPagesFromHost(
+        InkCanvasHost host,
+        IReadOnlyList<PageModel> pages,
+        DirtyPageTracker tracker)
     {
-        if (_pages.Count == 0 || !InkHost.IsEngineReady)
+        if (pages.Count == 0 || !host.IsEngineReady)
             return Array.Empty<int>();
 
-        var dirtyIndices = _dirtyPages.SnapshotDirtyPages(_pages.Count);
+        var dirtyIndices = tracker.SnapshotDirtyPages(pages.Count);
         foreach (int idx in dirtyIndices)
         {
-            string json = InkHost.ExportPageJson(idx);
-            InkEngineDtos.ApplyRustPayloadJsonToPage(_pages[idx], json);
+            string json = host.ExportPageJson(idx);
+            InkEngineDtos.ApplyRustPayloadJsonToPage(pages[idx], json);
         }
         return dirtyIndices;
     }
@@ -1730,6 +2049,29 @@ public partial class MainWindow : Window
         UpdatedAtUtc = source.UpdatedAtUtc
     };
 
+    private Task PersistNoteBundleToDiskAsync(
+        DocumentBundleStore store,
+        DocumentManifest manifest,
+        IReadOnlyList<PageModel> pagesToSave,
+        bool computeBundleSize,
+        CancellationToken ct = default)
+    {
+        return Task.Run(async () =>
+        {
+            await store.SaveManifestAsync(manifest, ct).ConfigureAwait(false);
+            foreach (var pg in pagesToSave)
+                await store.SavePageAsync(pg, ct).ConfigureAwait(false);
+
+            long sizeBytes = 4096;
+            if (computeBundleSize && Directory.Exists(store.BundleRoot))
+            {
+                sizeBytes = Directory.GetFiles(store.BundleRoot, "*", SearchOption.AllDirectories)
+                    .Sum(f => new FileInfo(f).Length);
+            }
+            _catalogDb.UpsertNote(manifest, sizeBytes);
+        }, ct);
+    }
+
     private async Task SaveCurrentNoteAsync()
     {
         if (_isClosing) return;
@@ -1755,41 +2097,100 @@ public partial class MainWindow : Window
     {
         if (_store is null || _manifest is null) return;
 
-        Guid savedNoteId = _manifest.Id;
         _isSaving = true;
+        try
+        {
+            await SavePaneNoteCoreAsync(
+                InkHost,
+                _store,
+                _manifest,
+                _pages,
+                _dirtyPages,
+                () => _hasUnsavedChanges = false,
+                () => _hasUnsavedChanges = true);
+        }
+        finally
+        {
+            _isSaving = false;
+            _activeSaveTask = null;
+        }
+    }
+
+    private async Task SaveSecondaryNoteAsync()
+    {
+        if (_isClosing) return;
+
+        while (_secondaryIsSaving && _secondaryActiveSaveTask is { } existing)
+        {
+            await existing;
+            if (_isClosing) return;
+        }
+
+        if (_isClosing || _secondaryIsSaving || !_secondaryHasUnsavedChanges || _secondaryStore is null || _secondaryManifest is null)
+            return;
+
+        var saveTask = SaveSecondaryNoteCoreAsync();
+        if (!saveTask.IsCompleted)
+        {
+            _secondaryActiveSaveTask = saveTask;
+        }
+        await saveTask;
+    }
+
+    private async Task SaveSecondaryNoteCoreAsync()
+    {
+        if (_secondaryStore is null || _secondaryManifest is null) return;
+
+        _secondaryIsSaving = true;
+        try
+        {
+            await SavePaneNoteCoreAsync(
+                SecondaryInkHost,
+                _secondaryStore,
+                _secondaryManifest,
+                _secondaryPages,
+                _secondaryDirtyPages,
+                () => _secondaryHasUnsavedChanges = false,
+                () => _secondaryHasUnsavedChanges = true);
+        }
+        finally
+        {
+            _secondaryIsSaving = false;
+            _secondaryActiveSaveTask = null;
+        }
+    }
+
+    private async Task SavePaneNoteCoreAsync(
+        InkCanvasHost host,
+        DocumentBundleStore store,
+        DocumentManifest manifest,
+        List<PageModel> pages,
+        DirtyPageTracker dirtyTracker,
+        Action clearUnsavedFlag,
+        Action restoreUnsavedFlag)
+    {
+        Guid savedNoteId = manifest.Id;
         IReadOnlyList<int> dirtyIndices = Array.Empty<int>();
         bool flushedAndCleared = false;
         try
         {
-            dirtyIndices = FlushDirtyPagesFromEngine();
-            _dirtyPages.Clear();
-            _hasUnsavedChanges = false;
+            dirtyIndices = FlushDirtyPagesFromHost(host, pages, dirtyTracker);
+            dirtyTracker.Clear();
+            clearUnsavedFlag();
             flushedAndCleared = true;
 
             var now = DateTimeOffset.UtcNow;
-            _manifest.UpdatedAtUtc = now;
-            var store = _store;
-            var manifest = SnapshotManifest(_manifest);
+            manifest.UpdatedAtUtc = now;
+            var manifestSnapshot = SnapshotManifest(manifest);
             List<PageModel> pagesToSave = dirtyIndices.Count > 0
                 ? dirtyIndices.Select(i =>
                 {
-                    _pages[i].UpdatedAtUtc = now;
-                    return SnapshotPageForSave(_pages[i]);
+                    pages[i].UpdatedAtUtc = now;
+                    return SnapshotPageForSave(pages[i]);
                 }).ToList()
                 : [];
 
-            await Task.Run(async () =>
-            {
-                await store.SaveManifestAsync(manifest).ConfigureAwait(false);
-                foreach (var pg in pagesToSave)
-                    await store.SavePageAsync(pg).ConfigureAwait(false);
-
-                long sizeBytes = Directory.Exists(store.BundleRoot)
-                    ? Directory.GetFiles(store.BundleRoot, "*", SearchOption.AllDirectories)
-                        .Sum(f => new FileInfo(f).Length)
-                    : 4096;
-                _catalogDb.UpsertNote(manifest, sizeBytes);
-            });
+            await PersistNoteBundleToDiskAsync(store, manifestSnapshot, pagesToSave, computeBundleSize: true);
 
             if (!_isClosing)
             {
@@ -1802,25 +2203,31 @@ public partial class MainWindow : Window
             if (flushedAndCleared)
             {
                 foreach (int idx in dirtyIndices)
-                    _dirtyPages.MarkDirty(idx);
-                _hasUnsavedChanges = true;
+                    dirtyTracker.MarkDirty(idx);
+                restoreUnsavedFlag();
             }
             throw;
-        }
-        finally
-        {
-            _isSaving = false;
-            _activeSaveTask = null;
         }
     }
 
     private void MarkDirty()
     {
         _hasUnsavedChanges = true;
-        if (_manifest is not null)
+        MarkTabDirtyAndScheduleAutoSave(_manifest?.Id);
+    }
+
+    private void MarkSecondaryDirty()
+    {
+        _secondaryHasUnsavedChanges = true;
+        MarkTabDirtyAndScheduleAutoSave(_secondaryManifest?.Id);
+    }
+
+    private void MarkTabDirtyAndScheduleAutoSave(Guid? noteId)
+    {
+        if (noteId is { } id && id != Guid.Empty)
         {
-            bool wasDirty = IsTabMarkedDirty(_manifest.Id);
-            _tabManager.SetDirty(_manifest.Id, true);
+            bool wasDirty = IsTabMarkedDirty(id);
+            _tabManager.SetDirty(id, true);
             if (!wasDirty)
             {
                 RebuildNoteTabStrip();
@@ -1850,10 +2257,20 @@ public partial class MainWindow : Window
     private void OnEngineSceneChanged(int pageIdx)
     {
         if (_isClosing) return;
+        SetActivePaneTarget(SplitPaneTarget.Primary);
         _dirtyPages.MarkDirty(pageIdx);
         MarkDirty();
         RefreshUndoRedoButtons();
         ScheduleThumbnailRefresh(pageIdx);
+    }
+
+    private void OnSecondaryEngineSceneChanged(int pageIdx)
+    {
+        if (_isClosing || !_tabManager.IsSplitEnabled) return;
+        SetActivePaneTarget(SplitPaneTarget.Secondary);
+        _secondaryDirtyPages.MarkDirty(pageIdx);
+        MarkSecondaryDirty();
+        RefreshSecondaryUndoRedoButtons();
     }
 
     private async void OnEngineActivePageChanged(int pageIdx)
@@ -1864,6 +2281,14 @@ public partial class MainWindow : Window
         RefreshPagesSidebarHighlight();
         SyncPaperPopupState();
         await EnsureVisiblePdfBackgroundsAsync(pageIdx);
+    }
+
+    private async void OnSecondaryEngineActivePageChanged(int pageIdx)
+    {
+        if (_isClosing || !_tabManager.IsSplitEnabled || pageIdx < 0 || pageIdx >= _secondaryPages.Count) return;
+        _secondaryCurrentPageIndex = pageIdx;
+        UpdateSecondaryHeaderUi();
+        await EnsureSecondaryVisiblePdfBackgroundsAsync(pageIdx);
     }
 
     private void OnEngineZoomChanged(float zoom)
@@ -1889,6 +2314,28 @@ public partial class MainWindow : Window
         }
     }
 
+    private PageModel CreateNextAutoAppendPage(IReadOnlyList<PageModel> existingPages)
+    {
+        var lastPage = existingPages.Count > 0 ? existingPages[^1] : null;
+        bool lastIsPdf = lastPage?.Entities.OfType<PdfPageEntity>().Any() == true;
+
+        PaperConfig nextPaper = lastPage is null
+            ? new PaperConfig(Pattern: PaperPattern.MathGrid, Standard: ParsePageStandard(_appSettings.PageSizeStandard))
+            : lastIsPdf
+                ? new PaperConfig(
+                    Pattern: PaperPattern.MathGrid,
+                    Standard: ParsePageStandard(_appSettings.PageSizeStandard),
+                    IsLandscape: lastPage.Paper.IsLandscape,
+                    BackgroundHex: "#FDFCFA",
+                    CustomWidthPx: lastPage.Paper.CustomWidthPx,
+                    CustomHeightPx: lastPage.Paper.CustomHeightPx)
+                : lastPage.Paper;
+
+        var nextPage = new PageModel { Paper = nextPaper };
+        nextPage.Layers.Add(new LayerNode { Name = "Ink Layer", Order = 0 });
+        return nextPage;
+    }
+
     private async void OnAutoAppendPageRequested()
     {
         if (_isClosing || _isAppendingPage || _manifest is null) return;
@@ -1899,23 +2346,7 @@ public partial class MainWindow : Window
         _lastAutoAppendUtc = now;
         try
         {
-            var lastPage = _pages.Count > 0 ? _pages[^1] : null;
-            bool lastIsPdf = lastPage?.Entities.OfType<PdfPageEntity>().Any() == true;
-
-            PaperConfig nextPaper = lastPage is null
-                ? new PaperConfig(Pattern: PaperPattern.MathGrid, Standard: ParsePageStandard(_appSettings.PageSizeStandard))
-                : lastIsPdf
-                    ? new PaperConfig(
-                        Pattern: PaperPattern.MathGrid,
-                        Standard: ParsePageStandard(_appSettings.PageSizeStandard),
-                        IsLandscape: lastPage.Paper.IsLandscape,
-                        BackgroundHex: "#FDFCFA",
-                        CustomWidthPx: lastPage.Paper.CustomWidthPx,
-                        CustomHeightPx: lastPage.Paper.CustomHeightPx)
-                    : lastPage.Paper;
-
-            var nextPage = new PageModel { Paper = nextPaper };
-            nextPage.Layers.Add(new LayerNode { Name = "Ink Layer", Order = 0 });
+            var nextPage = CreateNextAutoAppendPage(_pages);
             _pages.Add(nextPage);
             _manifest.PageOrder.Add(nextPage.Id);
 
@@ -1934,10 +2365,48 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnTextInsertRequested(TextInsertRequest req)
+    private async void OnSecondaryAutoAppendPageRequested()
+    {
+        if (_isClosing || !_tabManager.IsSplitEnabled || _secondaryIsAppendingPage || _secondaryManifest is null) return;
+        var now = DateTime.UtcNow;
+        if ((now - _lastSecondaryAutoAppendUtc).TotalMilliseconds < 650) return;
+
+        _secondaryIsAppendingPage = true;
+        _lastSecondaryAutoAppendUtc = now;
+        try
+        {
+            var nextPage = CreateNextAutoAppendPage(_secondaryPages);
+            _secondaryPages.Add(nextPage);
+            _secondaryManifest.PageOrder.Add(nextPage.Id);
+
+            SecondaryInkHost.AppendPage(nextPage.Paper);
+            UpdateSecondaryHeaderUi();
+            _secondaryDirtyPages.MarkDirty(_secondaryPages.Count - 1);
+            MarkSecondaryDirty();
+            await SaveSecondaryNoteAsync();
+        }
+        finally
+        {
+            _secondaryIsAppendingPage = false;
+        }
+    }
+
+    private void OnTextInsertRequestedForPane(TextInsertRequest req, bool forSecondary)
     {
         if (_isClosing) return;
+        if (forSecondary)
+        {
+            if (!_tabManager.IsSplitEnabled) return;
+            SetActivePaneTarget(SplitPaneTarget.Secondary);
+        }
+        else
+        {
+            SetActivePaneTarget(SplitPaneTarget.Primary);
+        }
+
+        _pendingTextForSecondary = forSecondary;
         _pendingTextRequest = req;
+        TextInputPopup.PlacementTarget = forSecondary ? SecondaryInkHost : InkHost;
         var dpi = VisualTreeHelper.GetDpi(this);
         TextInputPopup.HorizontalOffset = Math.Max(8, req.ScreenX / dpi.DpiScaleX);
         TextInputPopup.VerticalOffset = Math.Max(8, req.ScreenY / dpi.DpiScaleY);
@@ -1962,6 +2431,7 @@ public partial class MainWindow : Window
         {
             TextInputPopup.IsOpen = false;
             _pendingTextRequest = null;
+            _pendingTextForSecondary = false;
             e.Handled = true;
         }
     }
@@ -1972,13 +2442,25 @@ public partial class MainWindow : Window
     {
         if (_pendingTextRequest is { } req && !string.IsNullOrWhiteSpace(InlineTextBox.Text))
         {
-            InkHost.AddText(req.PageIndex, req.LocalX, req.LocalY, 20f, InlineTextBox.Text.Trim());
-            _dirtyPages.MarkDirty(req.PageIndex);
-            MarkDirty();
-            RefreshUndoRedoButtons();
+            string text = InlineTextBox.Text.Trim();
+            if (_pendingTextForSecondary && _tabManager.IsSplitEnabled && SecondaryInkHost.IsEngineReady)
+            {
+                SecondaryInkHost.AddText(req.PageIndex, req.LocalX, req.LocalY, 20f, text);
+                _secondaryDirtyPages.MarkDirty(req.PageIndex);
+                MarkSecondaryDirty();
+                RefreshSecondaryUndoRedoButtons();
+            }
+            else
+            {
+                InkHost.AddText(req.PageIndex, req.LocalX, req.LocalY, 20f, text);
+                _dirtyPages.MarkDirty(req.PageIndex);
+                MarkDirty();
+                RefreshUndoRedoButtons();
+            }
         }
         TextInputPopup.IsOpen = false;
         _pendingTextRequest = null;
+        _pendingTextForSecondary = false;
         FocusCanvasDelayed();
     }
 
@@ -1991,10 +2473,14 @@ public partial class MainWindow : Window
         if (_activeTool == V2ToolMode.Laserpoint && nextTool != V2ToolMode.Laserpoint)
         {
             InkHost.ClearLaserStrokes();
+            if (SecondaryInkHost.IsEngineReady)
+                SecondaryInkHost.ClearLaserStrokes();
         }
         if (!IsSelectMode(nextTool) && IsSelectMode(_activeTool))
         {
             InkHost.ClearSelection();
+            if (SecondaryInkHost.IsEngineReady)
+                SecondaryInkHost.ClearSelection();
         }
 
         _activeTool = nextTool;
@@ -2006,14 +2492,23 @@ public partial class MainWindow : Window
 
     private void ApplyToolsToEngine()
     {
-        if (!InkHost.IsEngineReady) return;
-        InkHost.SetPen(ActivePen);
-        InkHost.SetTool(_activeTool, _eraserRadiusPx, _eraserWholeStroke);
+        ApplyToolsToHost(InkHost);
+        if (_tabManager.IsSplitEnabled)
+        {
+            ApplyToolsToHost(SecondaryInkHost);
+        }
+    }
+
+    private void ApplyToolsToHost(InkCanvasHost host)
+    {
+        if (!host.IsEngineReady) return;
+        host.SetPen(ActivePen);
+        host.SetTool(_activeTool, _eraserRadiusPx, _eraserWholeStroke);
         if (_activeTool == V2ToolMode.Shape)
         {
-            InkHost.SetShapeMode(_activeShapeKind, _activeShapeFilled);
+            host.SetShapeMode(_activeShapeKind, _activeShapeFilled);
         }
-        InkHost.SetRulerVisible(_rulerVisible);
+        host.SetRulerVisible(_rulerVisible);
     }
 
     private void SyncUiFromState()
@@ -2143,12 +2638,30 @@ public partial class MainWindow : Window
         PageCounterText.Text = $"({_currentPageIndex + 1}/{Math.Max(1, _pages.Count)})";
     }
 
+    private void UpdateSecondaryHeaderUi()
+    {
+        SecondaryPageCounterText.Text = $"({_secondaryCurrentPageIndex + 1}/{Math.Max(1, _secondaryPages.Count)})";
+    }
+
     private void RefreshUndoRedoButtons()
     {
         if (!InkHost.IsEngineReady) return;
         var stats = InkHost.GetTelemetry();
         UndoBtn.IsEnabled = stats.CanUndo != 0;
         RedoBtn.IsEnabled = stats.CanRedo != 0;
+    }
+
+    private void RefreshSecondaryUndoRedoButtons()
+    {
+        if (!_tabManager.IsSplitEnabled || !SecondaryInkHost.IsEngineReady)
+        {
+            BtnSecondaryUndo.IsEnabled = false;
+            BtnSecondaryRedo.IsEnabled = false;
+            return;
+        }
+        var stats = SecondaryInkHost.GetTelemetry();
+        BtnSecondaryUndo.IsEnabled = stats.CanUndo != 0;
+        BtnSecondaryRedo.IsEnabled = stats.CanRedo != 0;
     }
 
     // =========================================================================
@@ -2290,7 +2803,7 @@ public partial class MainWindow : Window
         {
             _autoSaveTimer.Stop();
         }
-        else if (_hasUnsavedChanges)
+        else if (_hasUnsavedChanges || (_tabManager.IsSplitEnabled && _secondaryHasUnsavedChanges))
         {
             _autoSaveTimer.Stop();
             _autoSaveTimer.Start();
@@ -2308,10 +2821,25 @@ public partial class MainWindow : Window
             _pdfService.ClearRenderCache();
             _uploadedPdfPages.Clear();
             _ = EnsureVisiblePdfBackgroundsAsync(_currentPageIndex);
+            if (_tabManager.IsSplitEnabled)
+            {
+                _secondaryUploadedPdfPages.Clear();
+                _ = EnsureSecondaryVisiblePdfBackgroundsAsync(_secondaryCurrentPageIndex);
+            }
         }
 
         // 4. Rust Canvas Interaction Settings
-        InkHost.SetInteractionSettings(
+        ApplyInteractionSettingsToHost(InkHost);
+        if (_tabManager.IsSplitEnabled)
+        {
+            ApplyInteractionSettingsToHost(SecondaryInkHost);
+        }
+    }
+
+    private void ApplyInteractionSettingsToHost(InkCanvasHost host)
+    {
+        if (!host.IsEngineReady) return;
+        host.SetInteractionSettings(
             _appSettings.BackToPenAfterErase,
             _appSettings.DoubleTapZoomEnabled,
             (uint)_appSettings.WritingArea,
@@ -2413,6 +2941,15 @@ public partial class MainWindow : Window
                 _dirtyPages.MarkAllDirty(_pages.Count);
                 _hasUnsavedChanges = true;
                 await SaveCurrentNoteAsync();
+            }
+            if (_tabManager.IsSplitEnabled && _secondaryManifest is not null)
+            {
+                string secBundle = IOPath.Combine(_workspaceRoot, $"{_secondaryManifest.Id:N}.inknote");
+                _secondaryStore = new DocumentBundleStore(secBundle);
+                _secondaryStore.EnsureStructure();
+                _secondaryDirtyPages.MarkAllDirty(_secondaryPages.Count);
+                _secondaryHasUnsavedChanges = true;
+                await SaveSecondaryNoteAsync();
             }
         }
         catch (Exception ex)
@@ -2581,6 +3118,10 @@ public partial class MainWindow : Window
         CloseDismissiblePopups();
         _rulerVisible = !_rulerVisible;
         InkHost.SetRulerVisible(_rulerVisible);
+        if (_tabManager.IsSplitEnabled && SecondaryInkHost.IsEngineReady)
+        {
+            SecondaryInkHost.SetRulerVisible(_rulerVisible);
+        }
         SyncUiFromState();
         FocusCanvasDelayed();
     }
@@ -2632,6 +3173,10 @@ public partial class MainWindow : Window
         _eraserRadiusPx = (float)e.NewValue;
         EraserRadiusText.Text = $"{_eraserRadiusPx:0}";
         InkHost.SetTool(_activeTool, _eraserRadiusPx, _eraserWholeStroke);
+        if (_tabManager.IsSplitEnabled && SecondaryInkHost.IsEngineReady)
+        {
+            SecondaryInkHost.SetTool(_activeTool, _eraserRadiusPx, _eraserWholeStroke);
+        }
     }
 
     private void OnSelectButtonClick(object sender, RoutedEventArgs e)
@@ -2668,37 +3213,100 @@ public partial class MainWindow : Window
         SelectPopup.IsOpen = false;
     }
 
+    private bool IsSelectionInSecondary =>
+        _tabManager.IsSplitEnabled && _secondaryHasActiveSelection && SecondaryInkHost.IsEngineReady;
+
+    private void MarkPanePageDirty(bool secondary, int pageIdx, bool refreshThumbnail = true)
+    {
+        if (secondary)
+        {
+            _secondaryDirtyPages.MarkDirty(pageIdx);
+            MarkSecondaryDirty();
+            RefreshSecondaryUndoRedoButtons();
+        }
+        else
+        {
+            _dirtyPages.MarkDirty(pageIdx);
+            MarkDirty();
+            RefreshUndoRedoButtons();
+            if (refreshThumbnail)
+                ScheduleThumbnailRefresh(pageIdx);
+        }
+    }
+
+    private void DeleteSelectionOnActiveSelectionPane()
+    {
+        bool secondary = IsSelectionInSecondary;
+        var host = secondary ? SecondaryInkHost : InkHost;
+        int pageIdx = secondary ? _secondaryCurrentPageIndex : _currentPageIndex;
+        host.DeleteSelection();
+        MarkPanePageDirty(secondary, pageIdx);
+    }
+
     private void OnDeleteSelectionClick(object sender, RoutedEventArgs e)
     {
         SelectPopup.IsOpen = false;
-        InkHost.DeleteSelection();
-        _dirtyPages.MarkDirty(_currentPageIndex);
-        MarkDirty();
-        RefreshUndoRedoButtons();
+        DeleteSelectionOnActiveSelectionPane();
     }
 
     private void OnClearSelectionClick(object sender, RoutedEventArgs e)
     {
         SelectPopup.IsOpen = false;
         InkHost.ClearSelection();
+        if (SecondaryInkHost.IsEngineReady)
+            SecondaryInkHost.ClearSelection();
     }
 
-    private void OnEngineSelectionChanged(bool hasSelection, int count)
+    private void OnEngineSelectionChanged(bool hasSelection, int count) =>
+        UpdatePaneSelectionState(isSecondary: false, hasSelection);
+
+    private void OnSecondaryEngineSelectionChanged(bool hasSelection, int count) =>
+        UpdatePaneSelectionState(isSecondary: true, hasSelection);
+
+    private void UpdatePaneSelectionState(bool isSecondary, bool hasSelection)
     {
         if (_isClosing) return;
-        bool changed = _hasActiveSelection != hasSelection;
-        _hasActiveSelection = hasSelection;
+        bool prevAny = HasAnyActiveSelection;
+
+        if (isSecondary)
+        {
+            _secondaryHasActiveSelection = _tabManager.IsSplitEnabled && hasSelection;
+            if (_secondaryHasActiveSelection)
+            {
+                SetActivePaneTarget(SplitPaneTarget.Secondary);
+                if (_primaryHasActiveSelection && InkHost.IsEngineReady)
+                {
+                    _primaryHasActiveSelection = false;
+                    InkHost.ClearSelection();
+                }
+            }
+        }
+        else
+        {
+            _primaryHasActiveSelection = hasSelection;
+            if (hasSelection)
+            {
+                SetActivePaneTarget(SplitPaneTarget.Primary);
+                if (_tabManager.IsSplitEnabled && _secondaryHasActiveSelection && SecondaryInkHost.IsEngineReady)
+                {
+                    _secondaryHasActiveSelection = false;
+                    SecondaryInkHost.ClearSelection();
+                }
+            }
+        }
+
+        bool nextAny = HasAnyActiveSelection;
         BtnSelPaste.IsEnabled = !string.IsNullOrWhiteSpace(_selectionClipboardJson);
 
-        if (changed)
+        if (prevAny != nextAny)
         {
-            if (hasSelection)
+            if (nextAny)
                 UiMotion.CrossFadeToolbar(SelectionTopToolbarBorder, NormalTopToolbarBorder, slideFromTop: true);
             else
                 UiMotion.CrossFadeToolbar(NormalTopToolbarBorder, SelectionTopToolbarBorder, slideFromTop: false);
         }
 
-        if (!hasSelection)
+        if (!nextAny)
         {
             RecognizePopup.IsOpen = false;
         }
@@ -2708,6 +3316,8 @@ public partial class MainWindow : Window
     {
         RecognizePopup.IsOpen = false;
         InkHost.ClearSelection();
+        if (SecondaryInkHost.IsEngineReady)
+            SecondaryInkHost.ClearSelection();
         SetActiveToolMode(V2ToolMode.Pen);
         FocusCanvasDelayed();
     }
@@ -2715,10 +3325,7 @@ public partial class MainWindow : Window
     private void OnSelectionCutClick(object sender, RoutedEventArgs e)
     {
         if (!CopySelectionToClipboard()) return;
-        InkHost.DeleteSelection();
-        _dirtyPages.MarkDirty(_currentPageIndex);
-        MarkDirty();
-        RefreshUndoRedoButtons();
+        DeleteSelectionOnActiveSelectionPane();
     }
 
     private void OnSelectionCopyClick(object sender, RoutedEventArgs e)
@@ -2728,7 +3335,7 @@ public partial class MainWindow : Window
 
     private bool CopySelectionToClipboard()
     {
-        string json = InkHost.ExportSelectionJson();
+        string json = SelectionInkHost.ExportSelectionJson();
         var dto = InkEngineDtos.DeserializePayload(json);
         int total = (dto.Strokes?.Count ?? 0) + (dto.Shapes?.Count ?? 0) + (dto.Texts?.Count ?? 0);
         if (total == 0) return false;
@@ -2752,22 +3359,26 @@ public partial class MainWindow : Window
 
     private void PasteSelectionFromClipboard()
     {
-        if (string.IsNullOrWhiteSpace(_selectionClipboardJson) || _pages.Count == 0) return;
+        if (string.IsNullOrWhiteSpace(_selectionClipboardJson)) return;
+        bool targetSecondary = IsSecondaryPaneActive;
+        var pages = targetSecondary ? _secondaryPages : _pages;
+        if (pages.Count == 0) return;
+
         _pasteCountSinceCopy++;
         float offset = 24f * _pasteCountSinceCopy;
-        int idx = Math.Clamp(_currentPageIndex, 0, _pages.Count - 1);
-        InkHost.PasteToPageJson(idx, _selectionClipboardJson, offset, offset);
-        _dirtyPages.MarkDirty(idx);
-        MarkDirty();
-        RefreshUndoRedoButtons();
+        int idx = Math.Clamp(targetSecondary ? _secondaryCurrentPageIndex : _currentPageIndex, 0, pages.Count - 1);
+        var host = targetSecondary ? SecondaryInkHost : InkHost;
+        host.PasteToPageJson(idx, _selectionClipboardJson, offset, offset);
+        MarkPanePageDirty(targetSecondary, idx);
     }
 
     private void OnSelectionCloneClick(object sender, RoutedEventArgs e)
     {
-        InkHost.CloneSelection(24f, 24f);
-        _dirtyPages.MarkDirty(_currentPageIndex);
-        MarkDirty();
-        RefreshUndoRedoButtons();
+        bool secondary = IsSelectionInSecondary;
+        var host = secondary ? SecondaryInkHost : InkHost;
+        int pageIdx = secondary ? _secondaryCurrentPageIndex : _currentPageIndex;
+        host.CloneSelection(24f, 24f);
+        MarkPanePageDirty(secondary, pageIdx);
     }
 
     private async void OnSelectionRecognizeClick(object sender, RoutedEventArgs e)
@@ -2779,7 +3390,7 @@ public partial class MainWindow : Window
         }
 
         CloseDismissiblePopups(except: RecognizePopup);
-        var dto = InkEngineDtos.DeserializePayload(InkHost.ExportSelectionJson());
+        var dto = InkEngineDtos.DeserializePayload(SelectionInkHost.ExportSelectionJson());
         _recognizeSourceStrokes = dto.Strokes ?? [];
 
         if (_recognizeSourceStrokes.Count == 0)
@@ -2842,7 +3453,11 @@ public partial class MainWindow : Window
             return;
         }
 
-        var dto = InkEngineDtos.DeserializePayload(InkHost.ExportSelectionJson());
+        bool secondary = IsSelectionInSecondary;
+        var host = secondary ? SecondaryInkHost : InkHost;
+        int pageIdx = secondary ? _secondaryCurrentPageIndex : _currentPageIndex;
+
+        var dto = InkEngineDtos.DeserializePayload(host.ExportSelectionJson());
         var strokes = dto.Strokes ?? [];
         float minX = 80f, minY = 80f, maxY = 120f;
         uint colorArgb = InkEngineDtos.HexToArgb(ActivePen.ColorHex);
@@ -2862,11 +3477,9 @@ public partial class MainWindow : Window
         };
 
         var updated = new RustPagePayloadDto([], dto.Shapes ?? [], nextTexts);
-        InkHost.ReplaceSelectionJson(InkEngineDtos.SerializePayload(updated), selectInserted: false);
+        host.ReplaceSelectionJson(InkEngineDtos.SerializePayload(updated), selectInserted: false);
         RecognizePopup.IsOpen = false;
-        _dirtyPages.MarkDirty(_currentPageIndex);
-        MarkDirty();
-        RefreshUndoRedoButtons();
+        MarkPanePageDirty(secondary, pageIdx);
     }
 
     private void OnLaserpointClick(object sender, RoutedEventArgs e)
@@ -2922,6 +3535,10 @@ public partial class MainWindow : Window
 
         UpdatePenStrokePreview(animate: true);
         InkHost.SetPen(ActivePen);
+        if (_tabManager.IsSplitEnabled && SecondaryInkHost.IsEngineReady)
+        {
+            SecondaryInkHost.SetPen(ActivePen);
+        }
     }
 
     private void OnSelectWidthSliderMode(object sender, RoutedEventArgs e)
@@ -3189,25 +3806,63 @@ public partial class MainWindow : Window
         FocusCanvasDelayed();
     }
 
+    private void UndoOnPane(bool secondary)
+    {
+        if (secondary)
+        {
+            if (!_tabManager.IsSplitEnabled || !SecondaryInkHost.IsEngineReady) return;
+            SecondaryInkHost.Undo();
+            MarkPanePageDirty(secondary: true, _secondaryCurrentPageIndex);
+        }
+        else
+        {
+            InkHost.Undo();
+            MarkPanePageDirty(secondary: false, _currentPageIndex);
+        }
+    }
+
+    private void RedoOnPane(bool secondary)
+    {
+        if (secondary)
+        {
+            if (!_tabManager.IsSplitEnabled || !SecondaryInkHost.IsEngineReady) return;
+            SecondaryInkHost.Redo();
+            MarkPanePageDirty(secondary: true, _secondaryCurrentPageIndex);
+        }
+        else
+        {
+            InkHost.Redo();
+            MarkPanePageDirty(secondary: false, _currentPageIndex);
+        }
+    }
+
     private void OnUndoClick(object sender, RoutedEventArgs e)
     {
         CloseDismissiblePopups();
-        InkHost.Undo();
-        _dirtyPages.MarkDirty(_currentPageIndex);
-        MarkDirty();
-        RefreshUndoRedoButtons();
-        ScheduleThumbnailRefresh(_currentPageIndex);
+        UndoOnPane(secondary: false);
         FocusCanvasDelayed();
     }
 
     private void OnRedoClick(object sender, RoutedEventArgs e)
     {
         CloseDismissiblePopups();
-        InkHost.Redo();
-        _dirtyPages.MarkDirty(_currentPageIndex);
-        MarkDirty();
-        RefreshUndoRedoButtons();
-        ScheduleThumbnailRefresh(_currentPageIndex);
+        RedoOnPane(secondary: false);
+        FocusCanvasDelayed();
+    }
+
+    private void OnSecondaryUndoClick(object sender, RoutedEventArgs e)
+    {
+        CloseDismissiblePopups();
+        SetActivePaneTarget(SplitPaneTarget.Secondary);
+        UndoOnPane(secondary: true);
+        FocusCanvasDelayed();
+    }
+
+    private void OnSecondaryRedoClick(object sender, RoutedEventArgs e)
+    {
+        CloseDismissiblePopups();
+        SetActivePaneTarget(SplitPaneTarget.Secondary);
+        RedoOnPane(secondary: true);
         FocusCanvasDelayed();
     }
 
@@ -3231,11 +3886,28 @@ public partial class MainWindow : Window
     private async void OnSaveClick(object sender, RoutedEventArgs e)
     {
         CloseDismissiblePopups();
-        if (_pages.Count > 0 && !_dirtyPages.HasDirtyPages)
-            _dirtyPages.MarkAllDirty(_pages.Count);
-        _hasUnsavedChanges = true;
-        await SaveCurrentNoteAsync();
+        await SaveActiveAndDirtyPanesManualAsync();
         FocusCanvasDelayed();
+    }
+
+    private async Task SaveActiveAndDirtyPanesManualAsync()
+    {
+        if (_pages.Count > 0 && !_dirtyPages.HasDirtyPages && !IsSecondaryPaneActive)
+            _dirtyPages.MarkAllDirty(_pages.Count);
+        if (!IsSecondaryPaneActive || _hasUnsavedChanges)
+            _hasUnsavedChanges = true;
+        await SaveCurrentNoteAsync();
+
+        if (_tabManager.IsSplitEnabled && _secondaryStore is not null && _secondaryManifest is not null)
+        {
+            if (_secondaryPages.Count > 0 && !_secondaryDirtyPages.HasDirtyPages && IsSecondaryPaneActive)
+                _secondaryDirtyPages.MarkAllDirty(_secondaryPages.Count);
+            if (_secondaryHasUnsavedChanges || _secondaryDirtyPages.HasDirtyPages)
+            {
+                _secondaryHasUnsavedChanges = true;
+                await SaveSecondaryNoteAsync();
+            }
+        }
     }
 
     private async void OnNewNoteClick(object sender, RoutedEventArgs e)
@@ -3583,6 +4255,10 @@ public partial class MainWindow : Window
         if (_isClosing) return;
         CloseDismissiblePopups();
         await SaveCurrentNoteAsync();
+        if (_tabManager.IsSplitEnabled && _secondaryHasUnsavedChanges)
+        {
+            await SaveSecondaryNoteAsync();
+        }
         if (_isClosing) return;
 
         string? preferredProject = _manifest is not null
@@ -3614,6 +4290,17 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (_tabManager.IsSplitEnabled && _secondaryManifest is not null && _secondaryManifest.Id == noteId)
+        {
+            _secondaryManifest.Title = newTitle;
+            _tabManager.RenameTab(noteId, newTitle);
+            RebuildNoteTabStrip();
+            RefreshSecondaryNotePicker();
+            MarkSecondaryDirty();
+            await SaveSecondaryNoteAsync();
+            return;
+        }
+
         string bundleDir = IOPath.Combine(_workspaceRoot, $"{noteId:N}.inknote");
         if (!Directory.Exists(bundleDir)) return;
         var store = new DocumentBundleStore(bundleDir);
@@ -3624,6 +4311,10 @@ public partial class MainWindow : Window
         _catalogDb.UpsertNote(manifest, 4096);
         _tabManager.RenameTab(noteId, newTitle);
         RebuildNoteTabStrip();
+        if (_tabManager.IsSplitEnabled)
+        {
+            RefreshSecondaryNotePicker();
+        }
     }
 
     private async void DeleteNoteById(Guid noteId)
@@ -3633,28 +4324,78 @@ public partial class MainWindow : Window
         if (Directory.Exists(bundleDir))
             Directory.Delete(bundleDir, recursive: true);
 
-        Guid? nextTabId = _tabManager.CloseTab(noteId);
+        bool deletingPrimary = _manifest is not null && _manifest.Id == noteId;
+        bool deletingSecondary = _tabManager.IsSplitEnabled && _secondaryManifest is not null && _secondaryManifest.Id == noteId;
 
-        if (_manifest is not null && _manifest.Id == noteId)
+        if (deletingPrimary)
         {
             _hasUnsavedChanges = false;
             _dirtyPages.Clear();
+            _store = null;
+            _manifest = null;
+            _pages.Clear();
+            _primaryHasActiveSelection = false;
+        }
+        if (deletingSecondary)
+        {
+            ClearSecondaryPaneState();
+        }
+
+        Guid? nextTabId = _tabManager.CloseTab(noteId);
+
+        if (deletingPrimary)
+        {
             var remaining = _catalogDb.ListNotes();
             if (remaining.Count > 0)
             {
                 Guid targetId = nextTabId is { } id && remaining.Any(n => n.Id == id)
                     ? id
                     : remaining[0].Id;
+
+                bool promotedSecondaryToPrimary = _secondaryManifest is not null && _secondaryManifest.Id == targetId;
+                if (promotedSecondaryToPrimary)
+                {
+                    await SaveSecondaryNoteAsync();
+                    ClearSecondaryPaneState();
+                }
+
                 await OpenNoteByIdAsync(targetId);
+                await SyncSecondaryPaneAfterTabUpdateAsync();
             }
             else
             {
+                if (SecondaryPaneBorder.Visibility == Visibility.Visible)
+                {
+                    await DisableSplitViewAsync(skipSave: true);
+                }
                 await CreateNewNoteAsync("Ghi chú mới");
             }
             return;
         }
 
+        await SyncSecondaryPaneAfterTabUpdateAsync();
         RebuildNoteTabStrip();
+    }
+
+    private async Task SyncSecondaryPaneAfterTabUpdateAsync()
+    {
+        if (_isClosing) return;
+
+        if (_tabManager.IsSplitEnabled && _tabManager.SecondaryNoteId is { } nextSecId)
+        {
+            if (_secondaryManifest?.Id != nextSecId)
+            {
+                await OpenSecondaryNoteByIdAsync(nextSecId);
+            }
+            else
+            {
+                RefreshSecondaryNotePicker();
+            }
+        }
+        else if (SecondaryPaneBorder.Visibility == Visibility.Visible)
+        {
+            await DisableSplitViewAsync(skipSave: true);
+        }
     }
 
     // =========================================================================
@@ -3855,21 +4596,45 @@ public partial class MainWindow : Window
         {
             CloseDismissiblePopups();
             bool closingActive = _manifest is not null && _manifest.Id == noteId;
+            bool closingSecondary = _tabManager.IsSplitEnabled && _secondaryManifest is not null && _secondaryManifest.Id == noteId;
+
             if (closingActive)
             {
                 CommitPendingTitleEdit();
                 await SaveCurrentNoteAsync();
                 if (_isClosing) return;
             }
+            if (closingSecondary)
+            {
+                await SaveSecondaryNoteAsync();
+                if (_isClosing) return;
+            }
 
             Guid? nextNoteId = _tabManager.CloseTab(noteId);
+
             if (closingActive && nextNoteId is { } targetId)
             {
+                bool promotedSecondary = _secondaryManifest is not null && _secondaryManifest.Id == targetId;
+                if (promotedSecondary)
+                {
+                    await SaveSecondaryNoteAsync();
+                    ClearSecondaryPaneState();
+                }
+
                 await OpenNoteByIdAsync(targetId);
+                await SyncSecondaryPaneAfterTabUpdateAsync();
+            }
+            else if (closingSecondary)
+            {
+                await SyncSecondaryPaneAfterTabUpdateAsync();
             }
             else
             {
                 RebuildNoteTabStrip();
+                if (_tabManager.IsSplitEnabled)
+                {
+                    RefreshSecondaryNotePicker();
+                }
             }
 
             FocusCanvasDelayed();
@@ -3968,11 +4733,255 @@ public partial class MainWindow : Window
         FocusCanvasDelayed();
     }
 
-    private void OnToggleSplitTabClick(object sender, RoutedEventArgs e)
+    private async void OnToggleSplitTabClick(object sender, RoutedEventArgs e)
     {
-        // Task 4 wires full Split View.
         CloseDismissiblePopups();
-        FocusCanvasDelayed();
+        if (_isClosing || _isTogglingSplit) return;
+
+        if (_tabManager.IsSplitEnabled)
+            await DisableSplitViewAsync();
+        else
+            await EnableSplitViewAsync();
+    }
+
+    private async void OnCloseSplitClick(object sender, RoutedEventArgs e)
+    {
+        CloseDismissiblePopups();
+        if (_isClosing || _isTogglingSplit) return;
+
+        if (_tabManager.IsSplitEnabled)
+        {
+            await DisableSplitViewAsync();
+        }
+    }
+
+    private async Task EnableSplitViewAsync(Guid? preferredSecondaryId = null)
+    {
+        if (_isClosing || _isTogglingSplit) return;
+        _isTogglingSplit = true;
+        try
+        {
+            Guid? primaryId = _manifest?.Id;
+            Guid? targetId = null;
+
+            if (preferredSecondaryId is { } pref && pref != Guid.Empty && pref != primaryId)
+            {
+                targetId = pref;
+            }
+            else
+            {
+                targetId = _tabManager.Tabs
+                    .Where(t => t.NoteId != Guid.Empty && t.NoteId != primaryId)
+                    .Select(t => (Guid?)t.NoteId)
+                    .FirstOrDefault();
+            }
+
+            targetId ??= _catalogDb.ListNotes()
+                .Where(n => n.Id != Guid.Empty && n.Id != primaryId)
+                .Select(n => (Guid?)n.Id)
+                .FirstOrDefault();
+
+            targetId ??= await CreateSecondaryFallbackNoteAsync("Ghi chú 2");
+            if (_isClosing || targetId is not { } resolvedId) return;
+
+            _tabManager.EnableSplit(resolvedId);
+            PrimaryCanvasColumn.Width = new GridLength(1, GridUnitType.Star);
+            SecondaryCanvasColumn.Width = new GridLength(1, GridUnitType.Star);
+            SecondaryCanvasColumn.MinWidth = 260;
+            SplitCanvasSplitter.Visibility = Visibility.Visible;
+            SecondaryPaneBorder.Visibility = Visibility.Visible;
+            UpdateSplitFocusVisuals();
+            ButtonMotion.SetIsActive(BtnSplitTab, true);
+
+            SecondaryPaneBorder.UpdateLayout();
+            if (!SecondaryInkHost.IsEngineReady)
+            {
+                await Dispatcher.Yield(DispatcherPriority.Loaded);
+                if (_isClosing) return;
+            }
+
+            await OpenSecondaryNoteByIdAsync(resolvedId);
+            if (_isClosing) return;
+
+            if (SecondaryInkHost.IsEngineReady)
+            {
+                ApplyToolsToHost(SecondaryInkHost);
+                ApplyInteractionSettingsToHost(SecondaryInkHost);
+            }
+
+            FocusCanvasDelayed();
+        }
+        finally
+        {
+            _isTogglingSplit = false;
+        }
+    }
+
+    private async Task DisableSplitViewAsync(bool skipSave = false)
+    {
+        if (_isClosing || _isTogglingSplit) return;
+        _isTogglingSplit = true;
+        try
+        {
+            if (!skipSave && _secondaryHasUnsavedChanges)
+            {
+                await SaveSecondaryNoteAsync();
+                if (_isClosing) return;
+            }
+
+            UpdatePaneSelectionState(isSecondary: true, hasSelection: false);
+            ClearSecondaryPaneState();
+            if (SecondaryInkHost.IsEngineReady)
+            {
+                SecondaryInkHost.ClearLaserStrokes();
+                SecondaryInkHost.ClearSelection();
+            }
+
+            SecondaryCanvasColumn.MinWidth = 0;
+            SecondaryCanvasColumn.Width = new GridLength(0);
+            PrimaryCanvasColumn.Width = new GridLength(1, GridUnitType.Star);
+            SplitCanvasSplitter.Visibility = Visibility.Collapsed;
+            SecondaryPaneBorder.Visibility = Visibility.Collapsed;
+
+            _tabManager.DisableSplit();
+            UpdateSplitFocusVisuals();
+            ButtonMotion.SetIsActive(BtnSplitTab, false);
+            RebuildNoteTabStrip();
+            FocusCanvasDelayed();
+        }
+        finally
+        {
+            _isTogglingSplit = false;
+        }
+    }
+
+    private void ClearSecondaryPaneState()
+    {
+        CancelSecondaryPdfLoad();
+        SetSecondaryEngineNeedsReload(false);
+        _secondaryStore = null;
+        _secondaryManifest = null;
+        _secondaryPages.Clear();
+        _secondaryUploadedPdfPages.Clear();
+        _secondaryDirtyPages.Clear();
+        _secondaryCurrentPageIndex = 0;
+        _secondaryHasUnsavedChanges = false;
+        _secondaryHasActiveSelection = false;
+        _suppressSecondaryPickerEvents = true;
+        try
+        {
+            SecondaryNotePicker.Items.Clear();
+            SecondaryNotePicker.SelectedItem = null;
+        }
+        finally
+        {
+            _suppressSecondaryPickerEvents = false;
+        }
+        SecondaryPageCounterText.Text = "(1/1)";
+        BtnSecondaryUndo.IsEnabled = false;
+        BtnSecondaryRedo.IsEnabled = false;
+    }
+
+    private async Task<Guid> CreateSecondaryFallbackNoteAsync(string title)
+    {
+        var manifest = new DocumentManifest
+        {
+            Id = Guid.NewGuid(),
+            Title = title,
+            FolderPath = _manifest?.FolderPath ?? "Default/Chung"
+        };
+        var page = new PageModel
+        {
+            Paper = new PaperConfig(
+                Pattern: PaperPattern.MathGrid,
+                Standard: ParsePageStandard(_appSettings.PageSizeStandard))
+        };
+        page.Layers.Add(new LayerNode { Name = "Ink Layer", Order = 0 });
+        manifest.PageOrder.Add(page.Id);
+
+        string bundleDir = IOPath.Combine(_workspaceRoot, $"{manifest.Id:N}.inknote");
+        var store = new DocumentBundleStore(bundleDir);
+        store.EnsureStructure();
+        await store.SaveManifestAsync(manifest);
+        await store.SavePageAsync(page);
+        _catalogDb.UpsertNote(manifest, 4096);
+        _tabManager.EnsureBackgroundTab(manifest.Id, manifest.Title);
+        return manifest.Id;
+    }
+
+    private void RefreshSecondaryNotePicker()
+    {
+        bool prevSuppress = _suppressSecondaryPickerEvents;
+        _suppressSecondaryPickerEvents = true;
+        try
+        {
+            var options = new List<SecondaryNoteChoice>();
+            var seen = new HashSet<Guid>();
+            Guid? primaryId = _manifest?.Id;
+
+            foreach (var tab in _tabManager.Tabs)
+            {
+                if (tab.NoteId == Guid.Empty || tab.NoteId == primaryId || !seen.Add(tab.NoteId))
+                    continue;
+                options.Add(new SecondaryNoteChoice(tab.NoteId, tab.Title));
+            }
+
+            foreach (var note in _catalogDb.ListNotes())
+            {
+                if (note.Id == Guid.Empty || note.Id == primaryId || !seen.Add(note.Id))
+                    continue;
+                options.Add(new SecondaryNoteChoice(note.Id, note.Title));
+            }
+
+            if (_secondaryManifest is { } sec && sec.Id != Guid.Empty && sec.Id != primaryId && seen.Add(sec.Id))
+            {
+                options.Add(new SecondaryNoteChoice(sec.Id, sec.Title));
+            }
+
+            SecondaryNotePicker.Items.Clear();
+            SecondaryNoteChoice? selected = null;
+            foreach (var opt in options)
+            {
+                SecondaryNotePicker.Items.Add(opt);
+                if (_secondaryManifest is not null && opt.NoteId == _secondaryManifest.Id)
+                {
+                    selected = opt;
+                }
+            }
+
+            SecondaryNotePicker.SelectedItem = selected;
+        }
+        finally
+        {
+            _suppressSecondaryPickerEvents = prevSuppress;
+        }
+    }
+
+    private async void OnSecondaryNotePickerSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressSecondaryPickerEvents || _isClosing || !IsLoaded || !_tabManager.IsSplitEnabled)
+            return;
+        if (_isTogglingSplit || _isSwitchingSecondary)
+            return;
+        if (SecondaryNotePicker.SelectedItem is not SecondaryNoteChoice choice)
+            return;
+        if (choice.NoteId == Guid.Empty || choice.NoteId == _manifest?.Id || choice.NoteId == _secondaryManifest?.Id)
+            return;
+
+        _isSwitchingSecondary = true;
+        try
+        {
+            await OpenSecondaryNoteByIdAsync(choice.NoteId);
+            if (_isClosing) return;
+            _tabManager.EnableSplit(choice.NoteId);
+            SetActivePaneTarget(SplitPaneTarget.Secondary);
+            RebuildNoteTabStrip();
+            FocusCanvasDelayed();
+        }
+        finally
+        {
+            _isSwitchingSecondary = false;
+        }
     }
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
@@ -3987,11 +4996,24 @@ public partial class MainWindow : Window
             }
             return;
         }
-        if (TextInputPopup.IsOpen || NoteTitleBox.IsKeyboardFocusWithin || RecognizePopup.IsOpen || RecognizedResultBox.IsKeyboardFocusWithin)
+        if (TextInputPopup.IsOpen
+            || NoteTitleBox.IsKeyboardFocusWithin
+            || SecondaryNotePicker.IsDropDownOpen
+            || RecognizePopup.IsOpen
+            || RecognizedResultBox.IsKeyboardFocusWithin)
         {
-            if (e.Key == Key.Escape && CloseDismissiblePopups())
+            if (e.Key == Key.Escape)
             {
-                e.Handled = true;
+                if (SecondaryNotePicker.IsDropDownOpen)
+                {
+                    SecondaryNotePicker.IsDropDownOpen = false;
+                    e.Handled = true;
+                    return;
+                }
+                if (CloseDismissiblePopups())
+                {
+                    e.Handled = true;
+                }
             }
             return;
         }
@@ -4015,41 +5037,29 @@ public partial class MainWindow : Window
             switch (key)
             {
                 case Key.Z:
-                    InkHost.Undo();
-                    _dirtyPages.MarkDirty(_currentPageIndex);
-                    MarkDirty();
-                    RefreshUndoRedoButtons();
+                    UndoOnPane(IsSecondaryPaneActive);
                     return true;
                 case Key.Y:
-                    InkHost.Redo();
-                    _dirtyPages.MarkDirty(_currentPageIndex);
-                    MarkDirty();
-                    RefreshUndoRedoButtons();
+                    RedoOnPane(IsSecondaryPaneActive);
                     return true;
                 case Key.S:
-                    if (_pages.Count > 0 && !_dirtyPages.HasDirtyPages)
-                        _dirtyPages.MarkAllDirty(_pages.Count);
-                    _hasUnsavedChanges = true;
-                    _ = SaveCurrentNoteAsync();
+                    _ = SaveActiveAndDirtyPanesManualAsync();
                     return true;
                 case Key.D0:
                 case Key.NumPad0:
-                    InkHost.ResetCamera();
+                    ActiveInkHost.ResetCamera();
                     return true;
                 case Key.C:
-                    if (_hasActiveSelection)
+                    if (HasAnyActiveSelection)
                     {
                         CopySelectionToClipboard();
                         return true;
                     }
                     break;
                 case Key.X:
-                    if (_hasActiveSelection && CopySelectionToClipboard())
+                    if (HasAnyActiveSelection && CopySelectionToClipboard())
                     {
-                        InkHost.DeleteSelection();
-                        _dirtyPages.MarkDirty(_currentPageIndex);
-                        MarkDirty();
-                        RefreshUndoRedoButtons();
+                        DeleteSelectionOnActiveSelectionPane();
                         return true;
                     }
                     break;
@@ -4061,12 +5071,13 @@ public partial class MainWindow : Window
                     }
                     break;
                 case Key.D:
-                    if (_hasActiveSelection)
+                    if (HasAnyActiveSelection)
                     {
-                        InkHost.CloneSelection(24f, 24f);
-                        _dirtyPages.MarkDirty(_currentPageIndex);
-                        MarkDirty();
-                        RefreshUndoRedoButtons();
+                        bool secondary = IsSelectionInSecondary;
+                        var host = secondary ? SecondaryInkHost : InkHost;
+                        int pageIdx = secondary ? _secondaryCurrentPageIndex : _currentPageIndex;
+                        host.CloneSelection(24f, 24f);
+                        MarkPanePageDirty(secondary, pageIdx);
                         return true;
                     }
                     break;
@@ -4111,12 +5122,13 @@ public partial class MainWindow : Window
                 return true;
             case Key.Delete:
             case Key.Back:
-                if (_hasActiveSelection || IsSelectMode(_activeTool))
+                if (HasAnyActiveSelection || IsSelectMode(_activeTool))
                 {
-                    InkHost.DeleteSelection();
-                    _dirtyPages.MarkDirty(_currentPageIndex);
-                    MarkDirty();
-                    RefreshUndoRedoButtons();
+                    bool secondary = HasAnyActiveSelection ? IsSelectionInSecondary : IsSecondaryPaneActive;
+                    var host = secondary ? SecondaryInkHost : InkHost;
+                    int pageIdx = secondary ? _secondaryCurrentPageIndex : _currentPageIndex;
+                    host.DeleteSelection();
+                    MarkPanePageDirty(secondary, pageIdx);
                     return true;
                 }
                 return false;
@@ -4125,9 +5137,11 @@ public partial class MainWindow : Window
                 {
                     return true;
                 }
-                if (_hasActiveSelection || IsSelectMode(_activeTool))
+                if (HasAnyActiveSelection || IsSelectMode(_activeTool))
                 {
                     InkHost.ClearSelection();
+                    if (SecondaryInkHost.IsEngineReady)
+                        SecondaryInkHost.ClearSelection();
                     return true;
                 }
                 if (_isFullScreen)
@@ -4157,12 +5171,15 @@ public partial class MainWindow : Window
         _mainHwndSource?.RemoveHook(OnMainWindowWndProc);
         _mainHwndSource = null;
         CloseDismissiblePopups();
+        SecondaryNotePicker.IsDropDownOpen = false;
         UpdatePopup.IsOpen = false;
         _autoSaveTimer.Stop();
         _thumbRefreshTimer.Stop();
         _pdfLoadCts?.Cancel();
         _pdfLoadCts?.Dispose();
         _pdfLoadCts = null;
+        CancelSecondaryPdfLoad();
+        SetSecondaryEngineNeedsReload(false);
         _updateCts?.Cancel();
         _updateCts?.Dispose();
         _updateCts = null;
@@ -4177,10 +5194,19 @@ public partial class MainWindow : Window
             }
         }
 
-        bool needsFlush = _hasUnsavedChanges && _store is not null && _manifest is not null;
-        Task? inFlightSave = _activeSaveTask;
+        bool needsPrimaryFlush = _hasUnsavedChanges && _store is not null && _manifest is not null;
+        Task? inFlightPrimarySave = _activeSaveTask;
 
-        if (!needsFlush && (inFlightSave is null || inFlightSave.IsCompleted))
+        bool needsSecondaryFlush = _tabManager.IsSplitEnabled
+            && _secondaryHasUnsavedChanges
+            && _secondaryStore is not null
+            && _secondaryManifest is not null;
+        Task? inFlightSecondarySave = _secondaryActiveSaveTask;
+
+        if (!needsPrimaryFlush
+            && !needsSecondaryFlush
+            && (inFlightPrimarySave is null || inFlightPrimarySave.IsCompleted)
+            && (inFlightSecondarySave is null || inFlightSecondarySave.IsCompleted))
         {
             Hide();
             _autoUpdater.Dispose();
@@ -4193,65 +5219,97 @@ public partial class MainWindow : Window
         e.Cancel = true;
         Hide();
 
-        var store = _store;
-        DocumentManifest? manifestSnapshot = null;
-        List<PageModel> dirtyPagesToSave = [];
-        if (needsFlush && _manifest is not null)
-        {
-            var dirtyIndices = FlushDirtyPagesFromEngine();
-            _dirtyPages.Clear();
-            _hasUnsavedChanges = false;
-            var now = DateTimeOffset.UtcNow;
-            _manifest.UpdatedAtUtc = now;
-            manifestSnapshot = SnapshotManifest(_manifest);
-            dirtyPagesToSave = dirtyIndices.Select(i =>
-            {
-                _pages[i].UpdatedAtUtc = now;
-                return SnapshotPageForSave(_pages[i]);
-            }).ToList();
-        }
+        ShutdownPaneSnapshot? primarySnapshot = needsPrimaryFlush
+            ? CaptureShutdownSnapshot(_store, _manifest, _pages, _dirtyPages, InkHost, ref _hasUnsavedChanges)
+            : null;
 
-        _ = FinishShutdownAsync(inFlightSave, needsFlush, store, manifestSnapshot, dirtyPagesToSave);
+        ShutdownPaneSnapshot? secondarySnapshot = needsSecondaryFlush
+            ? CaptureShutdownSnapshot(_secondaryStore, _secondaryManifest, _secondaryPages, _secondaryDirtyPages, SecondaryInkHost, ref _secondaryHasUnsavedChanges)
+            : null;
+
+        _ = FinishShutdownAsync(inFlightPrimarySave, inFlightSecondarySave, primarySnapshot, secondarySnapshot);
+    }
+
+    private static ShutdownPaneSnapshot? CaptureShutdownSnapshot(
+        DocumentBundleStore? store,
+        DocumentManifest? manifest,
+        List<PageModel> pages,
+        DirtyPageTracker tracker,
+        InkCanvasHost host,
+        ref bool hasUnsavedChanges)
+    {
+        if (store is null || manifest is null) return null;
+
+        var dirtyIndices = FlushDirtyPagesFromHost(host, pages, tracker);
+        tracker.Clear();
+        hasUnsavedChanges = false;
+        var now = DateTimeOffset.UtcNow;
+        manifest.UpdatedAtUtc = now;
+        var manifestSnapshot = SnapshotManifest(manifest);
+        var dirtyPagesToSave = dirtyIndices.Select(i =>
+        {
+            pages[i].UpdatedAtUtc = now;
+            return SnapshotPageForSave(pages[i]);
+        }).ToList();
+
+        return new ShutdownPaneSnapshot(store, manifestSnapshot, dirtyPagesToSave);
+    }
+
+    private static async Task WaitForInFlightSaveAsync(Task? inFlightSave, CancellationToken ct)
+    {
+        if (inFlightSave is null) return;
+        try
+        {
+            await inFlightSave.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            // Do not let a failed prior save prevent flushing new dirty pages on shutdown.
+        }
     }
 
     private async Task FinishShutdownAsync(
-        Task? inFlightSave,
-        bool needsFlush,
-        DocumentBundleStore? store,
-        DocumentManifest? manifest,
-        List<PageModel> dirtyPagesToSave)
+        Task? inFlightPrimarySave,
+        Task? inFlightSecondarySave,
+        ShutdownPaneSnapshot? primarySnapshot,
+        ShutdownPaneSnapshot? secondarySnapshot)
     {
         try
         {
             await ShutdownSaveCoordinator.ExecuteWithTimeoutAsync(async ct =>
             {
-                if (inFlightSave is not null)
-                {
-                    try
-                    {
-                        await inFlightSave.WaitAsync(ct).ConfigureAwait(false);
-                    }
-                    catch (Exception) when (!ct.IsCancellationRequested)
-                    {
-                        // Do not let a failed prior save prevent flushing new dirty pages on shutdown.
-                    }
-                }
+                await WaitForInFlightSaveAsync(inFlightPrimarySave, ct).ConfigureAwait(false);
+                await WaitForInFlightSaveAsync(inFlightSecondarySave, ct).ConfigureAwait(false);
 
-                if (needsFlush && store is not null && manifest is not null)
+                var persistTasks = new List<Task>(2);
+                if (primarySnapshot is not null)
                 {
-                    await Task.Run(async () =>
-                    {
-                        await store.SaveManifestAsync(manifest, ct).ConfigureAwait(false);
-                        foreach (var pg in dirtyPagesToSave)
-                            await store.SavePageAsync(pg, ct).ConfigureAwait(false);
-                        _catalogDb.UpsertNote(manifest, 4096);
-                    }, ct).ConfigureAwait(false);
+                    persistTasks.Add(PersistNoteBundleToDiskAsync(
+                        primarySnapshot.Store,
+                        primarySnapshot.Manifest,
+                        primarySnapshot.DirtyPages,
+                        computeBundleSize: false,
+                        ct));
+                }
+                if (secondarySnapshot is not null)
+                {
+                    persistTasks.Add(PersistNoteBundleToDiskAsync(
+                        secondarySnapshot.Store,
+                        secondarySnapshot.Manifest,
+                        secondarySnapshot.DirtyPages,
+                        computeBundleSize: false,
+                        ct));
+                }
+                if (persistTasks.Count > 0)
+                {
+                    await Task.WhenAll(persistTasks).ConfigureAwait(false);
                 }
             }, TimeSpan.FromMilliseconds(3500));
         }
         finally
         {
             _hasUnsavedChanges = false;
+            _secondaryHasUnsavedChanges = false;
             _autoUpdater.Dispose();
             _pdfService.Dispose();
             _catalogDb.Dispose();
