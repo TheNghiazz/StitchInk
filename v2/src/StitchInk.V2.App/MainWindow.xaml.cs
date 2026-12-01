@@ -120,11 +120,13 @@ public partial class MainWindow : Window
     private readonly List<Button> _shapeGridButtons = [];
 
     private readonly DirtyPageTracker _dirtyPages = new();
+    private readonly NoteTabManager _tabManager = new();
     private int _activePresetIndex;
     private int _lastAnimatedPresetIndex = -1;
     private int _currentPageIndex;
     private bool _hasUnsavedChanges;
     private bool _isSaving;
+    private bool _isSwitchingTab;
     private bool _isClosing;
     private bool _closeSaveCompleted;
     private Task? _activeSaveTask;
@@ -326,6 +328,14 @@ public partial class MainWindow : Window
             if (notes.Count > 0)
             {
                 await OpenNoteByIdAsync(notes[0].Id);
+                if (!_isClosing)
+                {
+                    foreach (var extra in notes.Skip(1).Take(3))
+                    {
+                        _tabManager.EnsureBackgroundTab(extra.Id, extra.Title);
+                    }
+                    RebuildNoteTabStrip();
+                }
             }
             else
             {
@@ -508,7 +518,8 @@ public partial class MainWindow : Window
         SelectPopup,
         TextInputPopup,
         RecognizePopup,
-        SettingsPopup
+        SettingsPopup,
+        TabQuickOpenPopup
     ];
 
     private bool IsToggleButtonPopup(Popup popup) =>
@@ -518,7 +529,8 @@ public partial class MainWindow : Window
         || ReferenceEquals(popup, ShapesPopup)
         || ReferenceEquals(popup, EraserPopup)
         || ReferenceEquals(popup, SelectPopup)
-        || ReferenceEquals(popup, RecognizePopup);
+        || ReferenceEquals(popup, RecognizePopup)
+        || ReferenceEquals(popup, TabQuickOpenPopup);
 
     private bool HasOpenDismissiblePopup()
     {
@@ -1385,6 +1397,9 @@ public partial class MainWindow : Window
         LoadAllPagesIntoEngine();
         _dirtyPages.Clear();
         UpdateHeaderUi();
+        _tabManager.OpenOrActivate(manifest.Id, manifest.Title);
+        _tabManager.SetDirty(manifest.Id, false);
+        RebuildNoteTabStrip();
     }
 
     private async Task OpenNoteByIdAsync(Guid noteId)
@@ -1430,6 +1445,9 @@ public partial class MainWindow : Window
         LoadAllPagesIntoEngine();
         _dirtyPages.Clear();
         UpdateHeaderUi();
+        _tabManager.OpenOrActivate(manifest.Id, manifest.Title);
+        _tabManager.SetDirty(manifest.Id, false);
+        RebuildNoteTabStrip();
         await EnsureVisiblePdfBackgroundsAsync(0);
     }
 
@@ -1737,6 +1755,7 @@ public partial class MainWindow : Window
     {
         if (_store is null || _manifest is null) return;
 
+        Guid savedNoteId = _manifest.Id;
         _isSaving = true;
         IReadOnlyList<int> dirtyIndices = Array.Empty<int>();
         bool flushedAndCleared = false;
@@ -1771,6 +1790,12 @@ public partial class MainWindow : Window
                     : 4096;
                 _catalogDb.UpsertNote(manifest, sizeBytes);
             });
+
+            if (!_isClosing)
+            {
+                _tabManager.SetDirty(savedNoteId, false);
+                RebuildNoteTabStrip();
+            }
         }
         catch
         {
@@ -1792,12 +1817,30 @@ public partial class MainWindow : Window
     private void MarkDirty()
     {
         _hasUnsavedChanges = true;
+        if (_manifest is not null)
+        {
+            bool wasDirty = IsTabMarkedDirty(_manifest.Id);
+            _tabManager.SetDirty(_manifest.Id, true);
+            if (!wasDirty)
+            {
+                RebuildNoteTabStrip();
+            }
+        }
         _autoSaveTimer.Stop();
         if (!_isClosing && _appSettings.AutoSaveEnabled)
         {
             _autoSaveTimer.Interval = IdleDeferralPolicy.GetNormalAutoSaveInterval(_appSettings.AutoSaveIntervalSeconds);
             _autoSaveTimer.Start();
         }
+    }
+
+    private bool IsTabMarkedDirty(Guid noteId)
+    {
+        foreach (var tab in _tabManager.Tabs)
+        {
+            if (tab.NoteId == noteId) return tab.IsDirty;
+        }
+        return false;
     }
 
     // =========================================================================
@@ -3516,14 +3559,23 @@ public partial class MainWindow : Window
     private async void OnTitleLostFocus(object sender, RoutedEventArgs e)
     {
         if (_isClosing || _manifest is null) return;
-        string trimmed = NoteTitleBox.Text.Trim();
-        if (!string.IsNullOrEmpty(trimmed) && trimmed != _manifest.Title)
+        if (CommitPendingTitleEdit())
         {
-            _manifest.Title = trimmed;
-            UpdateHeaderUi();
-            MarkDirty();
             await SaveCurrentNoteAsync();
         }
+    }
+
+    private bool CommitPendingTitleEdit()
+    {
+        if (_manifest is null) return false;
+        string trimmed = NoteTitleBox.Text.Trim();
+        if (string.IsNullOrEmpty(trimmed) || trimmed == _manifest.Title) return false;
+        _manifest.Title = trimmed;
+        _tabManager.RenameTab(_manifest.Id, trimmed);
+        UpdateHeaderUi();
+        RebuildNoteTabStrip();
+        MarkDirty();
+        return true;
     }
 
     private async void OnGalleryClick(object sender, RoutedEventArgs e)
@@ -3554,7 +3606,9 @@ public partial class MainWindow : Window
         if (_manifest is not null && _manifest.Id == noteId)
         {
             _manifest.Title = newTitle;
+            _tabManager.RenameTab(noteId, newTitle);
             UpdateHeaderUi();
+            RebuildNoteTabStrip();
             MarkDirty();
             await SaveCurrentNoteAsync();
             return;
@@ -3568,6 +3622,8 @@ public partial class MainWindow : Window
         manifest.Title = newTitle;
         await store.SaveManifestAsync(manifest);
         _catalogDb.UpsertNote(manifest, 4096);
+        _tabManager.RenameTab(noteId, newTitle);
+        RebuildNoteTabStrip();
     }
 
     private async void DeleteNoteById(Guid noteId)
@@ -3577,6 +3633,8 @@ public partial class MainWindow : Window
         if (Directory.Exists(bundleDir))
             Directory.Delete(bundleDir, recursive: true);
 
+        Guid? nextTabId = _tabManager.CloseTab(noteId);
+
         if (_manifest is not null && _manifest.Id == noteId)
         {
             _hasUnsavedChanges = false;
@@ -3584,13 +3642,337 @@ public partial class MainWindow : Window
             var remaining = _catalogDb.ListNotes();
             if (remaining.Count > 0)
             {
-                await OpenNoteByIdAsync(remaining[0].Id);
+                Guid targetId = nextTabId is { } id && remaining.Any(n => n.Id == id)
+                    ? id
+                    : remaining[0].Id;
+                await OpenNoteByIdAsync(targetId);
             }
             else
             {
                 await CreateNewNoteAsync("Ghi chú mới");
             }
+            return;
         }
+
+        RebuildNoteTabStrip();
+    }
+
+    // =========================================================================
+    //  TOP NOTE TAB STRIP
+    // =========================================================================
+
+    private void RebuildNoteTabStrip()
+    {
+        NoteTabsPanel.Children.Clear();
+        bool showClose = _tabManager.Tabs.Count > 1;
+
+        foreach (var tab in _tabManager.Tabs)
+        {
+            bool isActive = tab.NoteId == _tabManager.ActiveNoteId;
+            NoteTabsPanel.Children.Add(CreateNoteTabElement(tab, isActive, showClose));
+        }
+
+        ButtonMotion.SetIsActive(BtnSplitTab, _tabManager.IsSplitEnabled);
+    }
+
+    private Border CreateNoteTabElement(NoteTabItem tab, bool isActive, bool showClose)
+    {
+        var activeBg = Brushes.White;
+        var activeBorder = new SolidColorBrush(Color.FromRgb(0xCB, 0xD5, 0xE1));
+        var hoverBg = new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0));
+        var accentBrush = new SolidColorBrush(Color.FromRgb(0x0B, 0x5C, 0xAD));
+
+        var tabBorder = new Border
+        {
+            Height = 30,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 4, 0),
+            CornerRadius = new CornerRadius(6, 6, 0, 0),
+            BorderThickness = new Thickness(1, 1, 1, 0),
+            Background = isActive ? activeBg : Brushes.Transparent,
+            BorderBrush = isActive ? activeBorder : Brushes.Transparent
+        };
+
+        if (!isActive)
+        {
+            tabBorder.MouseEnter += (_, _) => tabBorder.Background = hoverBg;
+            tabBorder.MouseLeave += (_, _) => tabBorder.Background = Brushes.Transparent;
+        }
+
+        var rootGrid = new Grid();
+        rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(2) });
+
+        var contentRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(10, 0, showClose ? 6 : 10, 0)
+        };
+
+        var selectBtn = new Button
+        {
+            Focusable = false,
+            Cursor = Cursors.Hand,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0, 4, 0, 4),
+            Template = CreateCleanButtonTemplate(),
+            ToolTip = tab.Title
+        };
+
+        var labelPanel = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        if (tab.IsDirty)
+        {
+            labelPanel.Children.Add(new TextBlock
+            {
+                Text = "•",
+                Foreground = accentBrush,
+                FontSize = 14,
+                FontWeight = FontWeights.Bold,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, -1, 5, 0)
+            });
+        }
+
+        labelPanel.Children.Add(new TextBlock
+        {
+            Text = tab.Title,
+            MaxWidth = 170,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            FontSize = 12,
+            FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
+            Foreground = new SolidColorBrush(isActive
+                ? Color.FromRgb(0x0F, 0x17, 0x2A)
+                : Color.FromRgb(0x47, 0x55, 0x69)),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+
+        selectBtn.Content = labelPanel;
+        Guid targetId = tab.NoteId;
+        selectBtn.Click += async (_, _) => await SwitchToTabAsync(targetId);
+        contentRow.Children.Add(selectBtn);
+
+        if (showClose)
+        {
+            var closeBtn = new Button
+            {
+                Width = 18,
+                Height = 18,
+                Margin = new Thickness(6, 0, 0, 0),
+                Focusable = false,
+                Cursor = Cursors.Hand,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                ToolTip = "Đóng tab (Ctrl+W)"
+            };
+
+            var closeBd = new Border
+            {
+                CornerRadius = new CornerRadius(4),
+                Background = Brushes.Transparent,
+                Width = 18,
+                Height = 18
+            };
+            var closeText = new TextBlock
+            {
+                Text = "×",
+                FontSize = 13,
+                FontWeight = FontWeights.Medium,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B)),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, -1, 0, 0)
+            };
+            closeBd.Child = closeText;
+            closeBtn.Template = CreateCleanButtonTemplate();
+            closeBtn.Content = closeBd;
+            closeBtn.MouseEnter += (_, _) =>
+            {
+                closeBd.Background = new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0));
+                closeText.Foreground = new SolidColorBrush(Color.FromRgb(0x0F, 0x17, 0x2A));
+            };
+            closeBtn.MouseLeave += (_, _) =>
+            {
+                closeBd.Background = Brushes.Transparent;
+                closeText.Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B));
+            };
+            closeBtn.Click += async (_, _) => await CloseTabAsync(targetId);
+            contentRow.Children.Add(closeBtn);
+        }
+
+        Grid.SetRow(contentRow, 0);
+        rootGrid.Children.Add(contentRow);
+
+        var indicator = new Border
+        {
+            Height = 2,
+            Background = isActive ? accentBrush : Brushes.Transparent
+        };
+        Grid.SetRow(indicator, 1);
+        rootGrid.Children.Add(indicator);
+
+        tabBorder.Child = rootGrid;
+        return tabBorder;
+    }
+
+    private async Task SwitchToTabAsync(Guid noteId)
+    {
+        if (_isClosing || _isSwitchingTab) return;
+        _isSwitchingTab = true;
+        try
+        {
+            CloseDismissiblePopups();
+            CommitPendingTitleEdit();
+
+            if (_manifest is not null && _manifest.Id == noteId)
+            {
+                _tabManager.OpenOrActivate(noteId, _manifest.Title);
+                RebuildNoteTabStrip();
+                FocusCanvasDelayed();
+                return;
+            }
+
+            await OpenNoteByIdAsync(noteId);
+            FocusCanvasDelayed();
+        }
+        finally
+        {
+            _isSwitchingTab = false;
+        }
+    }
+
+    private async Task CloseTabAsync(Guid noteId)
+    {
+        if (_isClosing || _isSwitchingTab || _tabManager.Tabs.Count <= 1) return;
+        _isSwitchingTab = true;
+        try
+        {
+            CloseDismissiblePopups();
+            bool closingActive = _manifest is not null && _manifest.Id == noteId;
+            if (closingActive)
+            {
+                CommitPendingTitleEdit();
+                await SaveCurrentNoteAsync();
+                if (_isClosing) return;
+            }
+
+            Guid? nextNoteId = _tabManager.CloseTab(noteId);
+            if (closingActive && nextNoteId is { } targetId)
+            {
+                await OpenNoteByIdAsync(targetId);
+            }
+            else
+            {
+                RebuildNoteTabStrip();
+            }
+
+            FocusCanvasDelayed();
+        }
+        finally
+        {
+            _isSwitchingTab = false;
+        }
+    }
+
+    private void OnNewOrPickTabClick(object sender, RoutedEventArgs e)
+    {
+        bool willOpen = !TabQuickOpenPopup.IsOpen && !WasJustClosedOnTarget(TabQuickOpenPopup);
+        CloseDismissiblePopups(except: TabQuickOpenPopup);
+        if (willOpen)
+        {
+            PopulateTabQuickOpenPopup();
+        }
+        TabQuickOpenPopup.IsOpen = willOpen;
+    }
+
+    private void PopulateTabQuickOpenPopup()
+    {
+        TabQuickOpenListPanel.Children.Clear();
+        var notes = _catalogDb.ListNotes();
+        if (notes.Count == 0)
+        {
+            TabQuickOpenListPanel.Children.Add(new TextBlock
+            {
+                Text = "Chưa có ghi chú nào",
+                FontSize = 12,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B)),
+                Margin = new Thickness(10, 6, 10, 6)
+            });
+            return;
+        }
+
+        var btnStyle = TryFindResource("PopupMenuBtn") as Style;
+        foreach (var note in notes.Take(12))
+        {
+            bool isCurrent = note.Id == _tabManager.ActiveNoteId;
+            var btn = new Button
+            {
+                Style = btnStyle,
+                Padding = new Thickness(10, 7, 10, 7)
+            };
+
+            var row = new DockPanel { LastChildFill = true };
+            if (isCurrent)
+            {
+                var badge = new TextBlock
+                {
+                    Text = "Đang mở",
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = new SolidColorBrush(Color.FromRgb(0x0B, 0x5C, 0xAD)),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(8, 0, 0, 0)
+                };
+                DockPanel.SetDock(badge, Dock.Right);
+                row.Children.Add(badge);
+            }
+
+            var info = new StackPanel();
+            info.Children.Add(new TextBlock
+            {
+                Text = note.Title,
+                FontSize = 12.5,
+                FontWeight = isCurrent ? FontWeights.SemiBold : FontWeights.Medium,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            info.Children.Add(new TextBlock
+            {
+                Text = $"{Math.Max(1, note.PageCount)} trang • {note.FolderPath}",
+                FontSize = 10.5,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B)),
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            row.Children.Add(info);
+
+            btn.Content = row;
+            Guid noteId = note.Id;
+            btn.Click += async (_, _) =>
+            {
+                TabQuickOpenPopup.IsOpen = false;
+                await SwitchToTabAsync(noteId);
+            };
+            TabQuickOpenListPanel.Children.Add(btn);
+        }
+    }
+
+    private async void OnTabQuickNewNoteClick(object sender, RoutedEventArgs e)
+    {
+        TabQuickOpenPopup.IsOpen = false;
+        await CreateNewNoteAsync($"Ghi chú {DateTime.Now:dd-MM HH:mm}");
+        FocusCanvasDelayed();
+    }
+
+    private void OnToggleSplitTabClick(object sender, RoutedEventArgs e)
+    {
+        // Task 4 wires full Split View.
+        CloseDismissiblePopups();
+        FocusCanvasDelayed();
     }
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
@@ -3685,6 +4067,25 @@ public partial class MainWindow : Window
                         _dirtyPages.MarkDirty(_currentPageIndex);
                         MarkDirty();
                         RefreshUndoRedoButtons();
+                        return true;
+                    }
+                    break;
+                case Key.Tab:
+                    if (_tabManager.Tabs.Count > 1 && !_isSwitchingTab)
+                    {
+                        CommitPendingTitleEdit();
+                        Guid? nextTabId = _tabManager.CycleNextTab();
+                        if (nextTabId is { } targetTabId)
+                        {
+                            _ = SwitchToTabAsync(targetTabId);
+                        }
+                        return true;
+                    }
+                    break;
+                case Key.W:
+                    if (_tabManager.Tabs.Count > 1 && !_isSwitchingTab && (_tabManager.ActiveNoteId ?? _manifest?.Id) is { } activeTabId)
+                    {
+                        _ = CloseTabAsync(activeTabId);
                         return true;
                     }
                     break;

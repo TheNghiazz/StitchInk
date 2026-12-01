@@ -18,12 +18,79 @@
     <Grid UseLayoutRounding="True" SnapsToDevicePixels="True">
         <Grid x:Name="EditorViewGrid">
             <Grid.RowDefinitions>
+                <RowDefinition Height="36" />
                 <RowDefinition Height="56" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
 
-        <!-- ROW 0: Scrble Ink Minimalist Single-Row White Top Toolbar (cross-fades with Selection Bar when items are selected) -->
-        <Border x:Name="NormalTopToolbarBorder" Grid.Row="0" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="0,0,0,1" Padding="12,0">
+        <!-- ROW 0: Compact 36px Note Tab Strip -->
+        <Border x:Name="NoteTabBarBorder" Grid.Row="0" Background="#F8FAFC" BorderBrush="#E2E8F0" BorderThickness="0,0,0,1" Padding="10,0">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <ScrollViewer Grid.Column="0"
+                              HorizontalScrollBarVisibility="Auto"
+                              VerticalScrollBarVisibility="Disabled"
+                              Focusable="False">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Stretch">
+                        <StackPanel x:Name="NoteTabsPanel" Orientation="Horizontal" VerticalAlignment="Stretch" />
+                        <Button x:Name="BtnNewOrPickTab"
+                                Focusable="False"
+                                Width="26"
+                                Height="26"
+                                Margin="4,0,2,0"
+                                VerticalAlignment="Center"
+                                Cursor="Hand"
+                                ToolTip="Mở nhanh hoặc tạo ghi chú mới"
+                                Click="OnNewOrPickTabClick">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border x:Name="Bd" CornerRadius="6" Background="Transparent">
+                                        <Path Width="11" Height="11" Stretch="Uniform"
+                                              Stroke="#475569" StrokeThickness="1.8"
+                                              StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                              HorizontalAlignment="Center" VerticalAlignment="Center"
+                                              Data="M6,1 L6,11 M1,6 L11,6" />
+                                    </Border>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="Bd" Property="Background" Value="#E2E8F0" />
+                                        </Trigger>
+                                        <Trigger Property="IsPressed" Value="True">
+                                            <Setter TargetName="Bd" Property="Background" Value="#CBD5E1" />
+                                        </Trigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
+                    </StackPanel>
+                </ScrollViewer>
+
+                <Button x:Name="BtnSplitTab"
+                        Grid.Column="1"
+                        Style="{StaticResource StudioToolBtn}"
+                        Padding="9,4"
+                        Margin="6,0,0,0"
+                        VerticalAlignment="Center"
+                        ToolTip="Chia đôi 2 ghi chú cạnh nhau (Split)"
+                        Click="OnToggleSplitTabClick">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Path Width="14" Height="12" Stretch="Uniform"
+                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                              StrokeThickness="1.5"
+                              StrokeLineJoin="Round"
+                              Data="M1,1 L15,1 L15,12 L1,12 Z M8,1 L8,12" />
+                        <TextBlock Text="Split" FontSize="11.5" Margin="5,0,0,0" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+            </Grid>
+        </Border>
+
+        <!-- ROW 1: Scrble Ink Minimalist Single-Row White Top Toolbar (cross-fades with Selection Bar when items are selected) -->
+        <Border x:Name="NormalTopToolbarBorder" Grid.Row="1" Background="#FFFFFF" BorderBrush="#E2E8F0" BorderThickness="0,0,0,1" Padding="12,0">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" />
@@ -153,9 +220,9 @@
             </Grid>
         </Border>
 
-        <!-- ROW 0 OVERLAY: Contextual Selection Bar (temporarily replaces top toolbar when selected) -->
+        <!-- ROW 1 OVERLAY: Contextual Selection Bar (temporarily replaces top toolbar when selected) -->
         <Border x:Name="SelectionTopToolbarBorder"
-                Grid.Row="0"
+                Grid.Row="1"
                 Visibility="Collapsed"
                 Background="#00529B"
                 Padding="14,0">
@@ -220,8 +287,8 @@
             </StackPanel>
         </Border>
 
-        <!-- ROW 1: Left Pages Strip + Clean Native Rust Direct2D Canvas -->
-        <Grid Grid.Row="1" Background="#F0F0F0">
+        <!-- ROW 2: Left Pages Strip + Clean Native Rust Direct2D Canvas -->
+        <Grid Grid.Row="2" Background="#F0F0F0">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
@@ -1019,6 +1086,32 @@
                         <Button x:Name="BtnUpdateLater" DockPanel.Dock="Left" Style="{StaticResource StudioToolBtn}" Padding="10,6" Content="Để sau" Click="OnDismissUpdateClick" />
                         <Button x:Name="BtnUpdateNow" DockPanel.Dock="Right" Style="{StaticResource PrimaryAccentBtn}" Padding="14,6" Content="Cập nhật ngay" Click="OnInstallUpdateNowClick" />
                     </DockPanel>
+                </StackPanel>
+            </Border>
+        </Popup>
+
+        <!-- 13. Tab Quick-Open & New Note Popup -->
+        <Popup x:Name="TabQuickOpenPopup"
+               PlacementTarget="{Binding ElementName=BtnNewOrPickTab}"
+               Placement="Bottom"
+               VerticalOffset="4"
+               AllowsTransparency="True"
+               StaysOpen="False"
+               controls:UiMotion.EnablePopupEntrance="True"
+               Closed="OnPopupClosed">
+            <Border Style="{StaticResource PopupCardStyle}" Width="268" Padding="8">
+                <StackPanel>
+                    <Button Style="{StaticResource PopupMenuBtn}" Click="OnTabQuickNewNoteClick">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Width="14" Height="14" Stretch="Uniform" Fill="#0B5CAD" Margin="0,0,10,0" Data="{StaticResource IconNewNote}" />
+                            <TextBlock Text="Tạo ghi chú mới" FontWeight="SemiBold" Foreground="#0B5CAD" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                    <Border Height="1" Background="#E5E7EB" Margin="6,6" />
+                    <TextBlock Text="Ghi chú gần đây" FontSize="11" FontWeight="SemiBold" Foreground="#64748B" Margin="8,0,8,4" />
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="260">
+                        <StackPanel x:Name="TabQuickOpenListPanel" />
+                    </ScrollViewer>
                 </StackPanel>
             </Border>
         </Popup>
