@@ -189,7 +189,7 @@ public partial class MainWindow : Window
     private bool _suppressSettingsDismissForDialog;
 
     private bool HasAnyActiveSelection =>
-        _primaryHasActiveSelection || (_tabManager.IsSplitEnabled && _secondaryHasActiveSelection);
+        _primaryHasActiveSelection || _secondaryHasActiveSelection;
 
     private bool IsSecondaryPaneActive =>
         _tabManager.IsSplitEnabled
@@ -1488,6 +1488,7 @@ public partial class MainWindow : Window
 
     private async Task CreateNewNoteAsync(string title, string folderPath = "Default/Chung")
     {
+        ClearPaneSelection(isSecondary: false);
         await SaveCurrentNoteAsync();
         if (_isClosing) return;
 
@@ -1515,6 +1516,7 @@ public partial class MainWindow : Window
         _currentPageIndex = 0;
         _hasUnsavedChanges = false;
         _dirtyPages.Clear();
+        ClearPaneSelection(isSecondary: false);
 
         await _store.SaveManifestAsync(manifest);
         await _store.SavePageAsync(page);
@@ -1561,12 +1563,14 @@ public partial class MainWindow : Window
 
     private async Task OpenNoteByIdAsync(Guid noteId)
     {
+        ClearPaneSelection(isSecondary: false);
         await SaveCurrentNoteAsync();
         if (_isClosing) return;
 
         Guid? swapToSecondaryId = null;
         if (_tabManager.IsSplitEnabled && _secondaryManifest is not null && _secondaryManifest.Id == noteId)
         {
+            ClearPaneSelection(isSecondary: true);
             await SaveSecondaryNoteAsync();
             if (_isClosing) return;
             if (_manifest is not null && _manifest.Id != noteId)
@@ -1592,7 +1596,7 @@ public partial class MainWindow : Window
         _currentPageIndex = 0;
         _hasUnsavedChanges = false;
         _dirtyPages.Clear();
-        _primaryHasActiveSelection = false;
+        ClearPaneSelection(isSecondary: false);
 
         LoadAllPagesIntoEngine();
         _dirtyPages.Clear();
@@ -1616,6 +1620,7 @@ public partial class MainWindow : Window
 
     private async Task OpenSecondaryNoteByIdAsync(Guid noteId)
     {
+        ClearPaneSelection(isSecondary: true);
         await SaveSecondaryNoteAsync();
         if (_isClosing) return;
 
@@ -1640,7 +1645,7 @@ public partial class MainWindow : Window
         _secondaryCurrentPageIndex = 0;
         _secondaryHasUnsavedChanges = false;
         _secondaryDirtyPages.Clear();
-        _secondaryHasActiveSelection = false;
+        ClearPaneSelection(isSecondary: true);
 
         LoadAllPagesIntoSecondaryEngine();
         _secondaryDirtyPages.Clear();
@@ -1659,6 +1664,7 @@ public partial class MainWindow : Window
         _pageThumbPdfBg.Clear();
         if (_pages.Count == 0 || !InkHost.IsEngineReady) return;
 
+        ClearPaneSelection(isSecondary: false);
         LoadPagesIntoHost(InkHost, _pages);
         RefreshUndoRedoButtons();
         RebuildPagesSidebar();
@@ -1679,6 +1685,7 @@ public partial class MainWindow : Window
         }
 
         SetSecondaryEngineNeedsReload(false);
+        ClearPaneSelection(isSecondary: true);
         LoadPagesIntoHost(SecondaryInkHost, _secondaryPages);
         ApplyToolsToHost(SecondaryInkHost);
         ApplyInteractionSettingsToHost(SecondaryInkHost);
@@ -3263,6 +3270,16 @@ public partial class MainWindow : Window
     private void OnSecondaryEngineSelectionChanged(bool hasSelection, int count) =>
         UpdatePaneSelectionState(isSecondary: true, hasSelection);
 
+    private void ClearPaneSelection(bool isSecondary)
+    {
+        UpdatePaneSelectionState(isSecondary, hasSelection: false);
+        var host = isSecondary ? SecondaryInkHost : InkHost;
+        if (host.IsEngineReady)
+        {
+            host.ClearSelection();
+        }
+    }
+
     private void UpdatePaneSelectionState(bool isSecondary, bool hasSelection)
     {
         if (_isClosing) return;
@@ -3274,10 +3291,11 @@ public partial class MainWindow : Window
             if (_secondaryHasActiveSelection)
             {
                 SetActivePaneTarget(SplitPaneTarget.Secondary);
-                if (_primaryHasActiveSelection && InkHost.IsEngineReady)
+                if (_primaryHasActiveSelection)
                 {
                     _primaryHasActiveSelection = false;
-                    InkHost.ClearSelection();
+                    if (InkHost.IsEngineReady)
+                        InkHost.ClearSelection();
                 }
             }
         }
@@ -3287,10 +3305,11 @@ public partial class MainWindow : Window
             if (hasSelection)
             {
                 SetActivePaneTarget(SplitPaneTarget.Primary);
-                if (_tabManager.IsSplitEnabled && _secondaryHasActiveSelection && SecondaryInkHost.IsEngineReady)
+                if (_secondaryHasActiveSelection)
                 {
                     _secondaryHasActiveSelection = false;
-                    SecondaryInkHost.ClearSelection();
+                    if (SecondaryInkHost.IsEngineReady)
+                        SecondaryInkHost.ClearSelection();
                 }
             }
         }
@@ -4329,16 +4348,20 @@ public partial class MainWindow : Window
 
         if (deletingPrimary)
         {
+            ClearPaneSelection(isSecondary: false);
             _hasUnsavedChanges = false;
             _dirtyPages.Clear();
             _store = null;
             _manifest = null;
             _pages.Clear();
-            _primaryHasActiveSelection = false;
         }
         if (deletingSecondary)
         {
             ClearSecondaryPaneState();
+        }
+        else if (deletingPrimary && _tabManager.IsSplitEnabled && _tabManager.Tabs.Count <= 2)
+        {
+            ClearPaneSelection(isSecondary: true);
         }
 
         Guid? nextTabId = _tabManager.CloseTab(noteId);
@@ -4355,6 +4378,7 @@ public partial class MainWindow : Window
                 bool promotedSecondaryToPrimary = _secondaryManifest is not null && _secondaryManifest.Id == targetId;
                 if (promotedSecondaryToPrimary)
                 {
+                    ClearPaneSelection(isSecondary: true);
                     await SaveSecondaryNoteAsync();
                     ClearSecondaryPaneState();
                 }
@@ -4600,9 +4624,14 @@ public partial class MainWindow : Window
 
             if (closingActive)
             {
+                ClearPaneSelection(isSecondary: false);
                 CommitPendingTitleEdit();
                 await SaveCurrentNoteAsync();
                 if (_isClosing) return;
+            }
+            if (closingSecondary || (closingActive && _tabManager.IsSplitEnabled && _tabManager.Tabs.Count <= 2))
+            {
+                ClearPaneSelection(isSecondary: true);
             }
             if (closingSecondary)
             {
@@ -4617,6 +4646,7 @@ public partial class MainWindow : Window
                 bool promotedSecondary = _secondaryManifest is not null && _secondaryManifest.Id == targetId;
                 if (promotedSecondary)
                 {
+                    ClearPaneSelection(isSecondary: true);
                     await SaveSecondaryNoteAsync();
                     ClearSecondaryPaneState();
                 }
@@ -4829,12 +4859,11 @@ public partial class MainWindow : Window
                 if (_isClosing) return;
             }
 
-            UpdatePaneSelectionState(isSecondary: true, hasSelection: false);
+            ClearPaneSelection(isSecondary: true);
             ClearSecondaryPaneState();
             if (SecondaryInkHost.IsEngineReady)
             {
                 SecondaryInkHost.ClearLaserStrokes();
-                SecondaryInkHost.ClearSelection();
             }
 
             SecondaryCanvasColumn.MinWidth = 0;
@@ -4866,7 +4895,7 @@ public partial class MainWindow : Window
         _secondaryDirtyPages.Clear();
         _secondaryCurrentPageIndex = 0;
         _secondaryHasUnsavedChanges = false;
-        _secondaryHasActiveSelection = false;
+        ClearPaneSelection(isSecondary: true);
         _suppressSecondaryPickerEvents = true;
         try
         {
