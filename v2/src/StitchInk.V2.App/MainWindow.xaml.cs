@@ -151,7 +151,9 @@ public partial class MainWindow : Window
     private bool _primaryHasActiveSelection;
     private bool _secondaryHasActiveSelection;
     private bool _isTogglingSplit;
-    private bool _isSwitchingSecondary;
+    private readonly SemaphoreSlim _tabSplitGate = new(1, 1);
+    private long _splitTransitionVersion;
+    private Task _deleteQueueTask = Task.CompletedTask;
 
     private int _activePresetIndex;
     private int _lastAnimatedPresetIndex = -1;
@@ -391,23 +393,26 @@ public partial class MainWindow : Window
     {
         try
         {
-            var notes = _catalogDb.ListNotes();
-            if (notes.Count > 0)
+            await RunWithTabSplitGateAsync(async () =>
             {
-                await OpenNoteByIdAsync(notes[0].Id);
-                if (!_isClosing)
+                var notes = _catalogDb.ListNotes();
+                if (notes.Count > 0)
                 {
-                    foreach (var extra in notes.Skip(1).Take(3))
+                    await OpenNoteByIdCoreAsync(notes[0].Id);
+                    if (!_isClosing)
                     {
-                        _tabManager.EnsureBackgroundTab(extra.Id, extra.Title);
+                        foreach (var extra in notes.Skip(1).Take(3))
+                        {
+                            _tabManager.EnsureBackgroundTab(extra.Id, extra.Title);
+                        }
+                        RebuildNoteTabStrip();
                     }
-                    RebuildNoteTabStrip();
                 }
-            }
-            else
-            {
-                await CreateNewNoteAsync("Ghi chú mới");
-            }
+                else
+                {
+                    await CreateNewNoteCoreAsync("Ghi chú mới");
+                }
+            });
         }
         catch
         {
@@ -1486,7 +1491,25 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task CreateNewNoteAsync(string title, string folderPath = "Default/Chung")
+    private async Task RunWithTabSplitGateAsync(Func<Task> action)
+    {
+        if (_isClosing) return;
+        await _tabSplitGate.WaitAsync();
+        try
+        {
+            if (_isClosing) return;
+            await action();
+        }
+        finally
+        {
+            _tabSplitGate.Release();
+        }
+    }
+
+    private Task CreateNewNoteAsync(string title, string folderPath = "Default/Chung") =>
+        RunWithTabSplitGateAsync(() => CreateNewNoteCoreAsync(title, folderPath));
+
+    private async Task CreateNewNoteCoreAsync(string title, string folderPath = "Default/Chung")
     {
         ClearPaneSelection(isSecondary: false);
         await SaveCurrentNoteAsync();
@@ -1528,6 +1551,7 @@ public partial class MainWindow : Window
         UpdateHeaderUi();
         _tabManager.OpenOrActivate(manifest.Id, manifest.Title);
         _tabManager.SetDirty(manifest.Id, false);
+        SetActivePaneTarget(SplitPaneTarget.Primary);
         RebuildNoteTabStrip();
         if (_tabManager.IsSplitEnabled)
         {
@@ -1561,7 +1585,10 @@ public partial class MainWindow : Window
         return (store, manifest, loadedPages);
     }
 
-    private async Task OpenNoteByIdAsync(Guid noteId)
+    private Task OpenNoteByIdAsync(Guid noteId) =>
+        RunWithTabSplitGateAsync(() => OpenNoteByIdCoreAsync(noteId));
+
+    private async Task OpenNoteByIdCoreAsync(Guid noteId)
     {
         ClearPaneSelection(isSecondary: false);
         await SaveCurrentNoteAsync();
@@ -1583,7 +1610,7 @@ public partial class MainWindow : Window
         if (_isClosing) return;
         if (bundle is null)
         {
-            await CreateNewNoteAsync("Ghi chú mới");
+            await CreateNewNoteCoreAsync("Ghi chú mới");
             return;
         }
 
@@ -1603,6 +1630,7 @@ public partial class MainWindow : Window
         UpdateHeaderUi();
         _tabManager.OpenOrActivate(manifest.Id, manifest.Title);
         _tabManager.SetDirty(manifest.Id, false);
+        SetActivePaneTarget(SplitPaneTarget.Primary);
         RebuildNoteTabStrip();
         await EnsureVisiblePdfBackgroundsAsync(0);
 
@@ -1610,7 +1638,7 @@ public partial class MainWindow : Window
 
         if (swapToSecondaryId is { } prevPrimaryId)
         {
-            await OpenSecondaryNoteByIdAsync(prevPrimaryId);
+            await OpenSecondaryNoteByIdCoreAsync(prevPrimaryId);
         }
         else if (_tabManager.IsSplitEnabled)
         {
@@ -1618,7 +1646,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task OpenSecondaryNoteByIdAsync(Guid noteId)
+    private async Task OpenSecondaryNoteByIdCoreAsync(Guid noteId)
     {
         ClearPaneSelection(isSecondary: true);
         await SaveSecondaryNoteAsync();
@@ -1660,6 +1688,8 @@ public partial class MainWindow : Window
 
     private void LoadAllPagesIntoEngine()
     {
+        _thumbRefreshTimer.Stop();
+        _pendingThumbPageIdx = -1;
         _uploadedPdfPages.Clear();
         _pageThumbPdfBg.Clear();
         if (_pages.Count == 0 || !InkHost.IsEngineReady) return;
@@ -2020,10 +2050,13 @@ public partial class MainWindow : Window
         IReadOnlyList<PageModel> pages,
         DirtyPageTracker tracker)
     {
-        if (pages.Count == 0 || !host.IsEngineReady)
+        if (pages.Count == 0)
             return Array.Empty<int>();
 
         var dirtyIndices = tracker.SnapshotDirtyPages(pages.Count);
+        if (!host.IsEngineReady)
+            return dirtyIndices;
+
         foreach (int idx in dirtyIndices)
         {
             string json = host.ExportPageJson(idx);
@@ -2113,6 +2146,7 @@ public partial class MainWindow : Window
                 _manifest,
                 _pages,
                 _dirtyPages,
+                isSecondary: false,
                 () => _hasUnsavedChanges = false,
                 () => _hasUnsavedChanges = true);
         }
@@ -2157,6 +2191,7 @@ public partial class MainWindow : Window
                 _secondaryManifest,
                 _secondaryPages,
                 _secondaryDirtyPages,
+                isSecondary: true,
                 () => _secondaryHasUnsavedChanges = false,
                 () => _secondaryHasUnsavedChanges = true);
         }
@@ -2173,6 +2208,7 @@ public partial class MainWindow : Window
         DocumentManifest manifest,
         List<PageModel> pages,
         DirtyPageTracker dirtyTracker,
+        bool isSecondary,
         Action clearUnsavedFlag,
         Action restoreUnsavedFlag)
     {
@@ -2201,8 +2237,12 @@ public partial class MainWindow : Window
 
             if (!_isClosing)
             {
-                _tabManager.SetDirty(savedNoteId, false);
-                RebuildNoteTabStrip();
+                bool isStillDirty = isSecondary ? _secondaryHasUnsavedChanges : _hasUnsavedChanges;
+                if (!isStillDirty)
+                {
+                    _tabManager.SetDirty(savedNoteId, false);
+                    RebuildNoteTabStrip();
+                }
             }
         }
         catch
@@ -4336,12 +4376,45 @@ public partial class MainWindow : Window
         }
     }
 
-    private async void DeleteNoteById(Guid noteId)
+    private void DeleteNoteById(Guid noteId)
     {
+        if (_isClosing || noteId == Guid.Empty) return;
+
+        // Remove from catalog synchronously so BrowseView callers (DeleteNotes / DeleteProject)
+        // see all deleted IDs immediately and earlier queued deletes do not reload notes in the same batch.
         _catalogDb.DeleteNote(noteId);
-        string bundleDir = IOPath.Combine(_workspaceRoot, $"{noteId:N}.inknote");
-        if (Directory.Exists(bundleDir))
-            Directory.Delete(bundleDir, recursive: true);
+        _deleteQueueTask = QueueDeleteNoteAsync(_deleteQueueTask, noteId);
+    }
+
+    private async Task QueueDeleteNoteAsync(Task previousDeleteTask, Guid noteId)
+    {
+        try
+        {
+            try
+            {
+                await previousDeleteTask;
+            }
+            catch
+            {
+                // Keep subsequent deletions running even if an earlier task faulted.
+            }
+
+            // Yield once so a synchronous foreach of DeleteNoteRequested?.Invoke(id)
+            // marks all deleted notes in _catalogDb before any fallback note reload begins.
+            await Dispatcher.Yield(DispatcherPriority.Normal);
+            if (_isClosing) return;
+
+            await RunWithTabSplitGateAsync(() => DeleteNoteCoreAsync(noteId));
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[DeleteNote] Failed for {noteId}: {ex}");
+        }
+    }
+
+    private async Task DeleteNoteCoreAsync(Guid noteId)
+    {
+        if (_isClosing) return;
 
         bool deletingPrimary = _manifest is not null && _manifest.Id == noteId;
         bool deletingSecondary = _tabManager.IsSplitEnabled && _secondaryManifest is not null && _secondaryManifest.Id == noteId;
@@ -4354,15 +4427,30 @@ public partial class MainWindow : Window
             _store = null;
             _manifest = null;
             _pages.Clear();
+            if (_activeSaveTask is { } inFlightPrimary)
+            {
+                try { await inFlightPrimary; } catch { }
+                if (_isClosing) return;
+            }
         }
         if (deletingSecondary)
         {
             ClearSecondaryPaneState();
+            if (_secondaryActiveSaveTask is { } inFlightSecondary)
+            {
+                try { await inFlightSecondary; } catch { }
+                if (_isClosing) return;
+            }
         }
         else if (deletingPrimary && _tabManager.IsSplitEnabled && _tabManager.Tabs.Count <= 2)
         {
             ClearPaneSelection(isSecondary: true);
         }
+
+        _catalogDb.DeleteNote(noteId);
+        string bundleDir = IOPath.Combine(_workspaceRoot, $"{noteId:N}.inknote");
+        if (Directory.Exists(bundleDir))
+            Directory.Delete(bundleDir, recursive: true);
 
         Guid? nextTabId = _tabManager.CloseTab(noteId);
 
@@ -4380,45 +4468,69 @@ public partial class MainWindow : Window
                 {
                     ClearPaneSelection(isSecondary: true);
                     await SaveSecondaryNoteAsync();
+                    if (_isClosing) return;
                     ClearSecondaryPaneState();
                 }
 
-                await OpenNoteByIdAsync(targetId);
-                await SyncSecondaryPaneAfterTabUpdateAsync();
+                await OpenNoteByIdCoreAsync(targetId);
+                if (_isClosing) return;
+                await SyncSecondaryPaneAfterTabUpdateCoreAsync();
             }
             else
             {
-                if (SecondaryPaneBorder.Visibility == Visibility.Visible)
+                if (SecondaryPaneBorder.Visibility == Visibility.Visible || _tabManager.IsSplitEnabled)
                 {
-                    await DisableSplitViewAsync(skipSave: true);
+                    await DisableSplitViewCoreAsync(skipSave: true);
+                    if (_isClosing) return;
                 }
-                await CreateNewNoteAsync("Ghi chú mới");
+                await CreateNewNoteCoreAsync("Ghi chú mới");
             }
             return;
         }
 
-        await SyncSecondaryPaneAfterTabUpdateAsync();
-        RebuildNoteTabStrip();
+        await SyncSecondaryPaneAfterTabUpdateCoreAsync();
+        if (!_isClosing)
+        {
+            RebuildNoteTabStrip();
+        }
     }
 
-    private async Task SyncSecondaryPaneAfterTabUpdateAsync()
+    private async Task SyncSecondaryPaneAfterTabUpdateCoreAsync()
     {
         if (_isClosing) return;
 
         if (_tabManager.IsSplitEnabled && _tabManager.SecondaryNoteId is { } nextSecId)
         {
+            if (nextSecId == _manifest?.Id)
+            {
+                var catalogIds = _catalogDb.ListNotes().Select(n => n.Id).ToHashSet();
+                Guid? otherTabId = _tabManager.Tabs
+                    .Where(t => t.NoteId != Guid.Empty && t.NoteId != _manifest.Id && catalogIds.Contains(t.NoteId))
+                    .Select(t => (Guid?)t.NoteId)
+                    .FirstOrDefault();
+                if (otherTabId is { } validSecId && _tabManager.EnableSplit(validSecId) is { } enabledSecId)
+                {
+                    nextSecId = enabledSecId;
+                }
+                else
+                {
+                    await DisableSplitViewCoreAsync(skipSave: true);
+                    return;
+                }
+            }
+
             if (_secondaryManifest?.Id != nextSecId)
             {
-                await OpenSecondaryNoteByIdAsync(nextSecId);
+                await OpenSecondaryNoteByIdCoreAsync(nextSecId);
             }
             else
             {
                 RefreshSecondaryNotePicker();
             }
         }
-        else if (SecondaryPaneBorder.Visibility == Visibility.Visible)
+        else if (SecondaryPaneBorder.Visibility == Visibility.Visible || _secondaryManifest is not null)
         {
-            await DisableSplitViewAsync(skipSave: true);
+            await DisableSplitViewCoreAsync(skipSave: true);
         }
     }
 
@@ -4586,25 +4698,45 @@ public partial class MainWindow : Window
         return tabBorder;
     }
 
-    private async Task SwitchToTabAsync(Guid noteId)
+    private Task SwitchToTabAsync(Guid noteId) =>
+        RunWithTabSplitGateAsync(() => SwitchToTabCoreAsync(noteId));
+
+    private async Task SwitchToTabCoreAsync(Guid noteId)
+    {
+        if (_isClosing) return;
+        CloseDismissiblePopups();
+        CommitPendingTitleEdit();
+
+        if (_manifest is not null && _manifest.Id == noteId)
+        {
+            _tabManager.OpenOrActivate(noteId, _manifest.Title);
+            SetActivePaneTarget(SplitPaneTarget.Primary);
+            RebuildNoteTabStrip();
+            FocusCanvasDelayed();
+            return;
+        }
+
+        await OpenNoteByIdCoreAsync(noteId);
+        FocusCanvasDelayed();
+    }
+
+    private async Task CycleNextTabAsync()
     {
         if (_isClosing || _isSwitchingTab) return;
         _isSwitchingTab = true;
         try
         {
-            CloseDismissiblePopups();
-            CommitPendingTitleEdit();
-
-            if (_manifest is not null && _manifest.Id == noteId)
+            await RunWithTabSplitGateAsync(async () =>
             {
-                _tabManager.OpenOrActivate(noteId, _manifest.Title);
-                RebuildNoteTabStrip();
-                FocusCanvasDelayed();
-                return;
-            }
-
-            await OpenNoteByIdAsync(noteId);
-            FocusCanvasDelayed();
+                if (_tabManager.Tabs.Count <= 1) return;
+                CloseDismissiblePopups();
+                CommitPendingTitleEdit();
+                Guid? nextTabId = _tabManager.CycleNextTab();
+                if (nextTabId is { } targetTabId)
+                {
+                    await SwitchToTabCoreAsync(targetTabId);
+                }
+            });
         }
         finally
         {
@@ -4612,66 +4744,78 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task CloseTabAsync(Guid noteId)
-    {
-        if (_isClosing || _isSwitchingTab || _tabManager.Tabs.Count <= 1) return;
-        _isSwitchingTab = true;
-        try
+    private Task CloseActiveTabAsync() =>
+        RunWithTabSplitGateAsync(async () =>
         {
-            CloseDismissiblePopups();
-            bool closingActive = _manifest is not null && _manifest.Id == noteId;
-            bool closingSecondary = _tabManager.IsSplitEnabled && _secondaryManifest is not null && _secondaryManifest.Id == noteId;
-
-            if (closingActive)
+            if (_tabManager.Tabs.Count <= 1) return;
+            if ((_tabManager.ActiveNoteId ?? _manifest?.Id) is { } activeTabId)
             {
-                ClearPaneSelection(isSecondary: false);
-                CommitPendingTitleEdit();
-                await SaveCurrentNoteAsync();
-                if (_isClosing) return;
+                await CloseTabCoreAsync(activeTabId);
             }
-            if (closingSecondary || (closingActive && _tabManager.IsSplitEnabled && _tabManager.Tabs.Count <= 2))
+        });
+
+    private Task CloseTabAsync(Guid noteId) =>
+        RunWithTabSplitGateAsync(() => CloseTabCoreAsync(noteId));
+
+    private async Task CloseTabCoreAsync(Guid noteId)
+    {
+        if (_isClosing || _tabManager.Tabs.Count <= 1 || !_tabManager.Tabs.Any(t => t.NoteId == noteId))
+            return;
+
+        CloseDismissiblePopups();
+        bool closingActive = _manifest is not null && _manifest.Id == noteId;
+        bool closingSecondary = _tabManager.IsSplitEnabled && _secondaryManifest is not null && _secondaryManifest.Id == noteId;
+
+        if (closingActive)
+        {
+            ClearPaneSelection(isSecondary: false);
+            CommitPendingTitleEdit();
+            await SaveCurrentNoteAsync();
+            if (_isClosing) return;
+        }
+        if (closingSecondary || (closingActive && _tabManager.IsSplitEnabled && _tabManager.Tabs.Count <= 2))
+        {
+            ClearPaneSelection(isSecondary: true);
+        }
+        if (closingSecondary)
+        {
+            await SaveSecondaryNoteAsync();
+            if (_isClosing) return;
+        }
+
+        Guid? nextNoteId = _tabManager.CloseTab(noteId);
+
+        if (closingActive && nextNoteId is { } targetId)
+        {
+            bool promotedSecondary = _secondaryManifest is not null && _secondaryManifest.Id == targetId;
+            if (promotedSecondary)
             {
                 ClearPaneSelection(isSecondary: true);
-            }
-            if (closingSecondary)
-            {
                 await SaveSecondaryNoteAsync();
                 if (_isClosing) return;
+                ClearSecondaryPaneState();
             }
 
-            Guid? nextNoteId = _tabManager.CloseTab(noteId);
-
-            if (closingActive && nextNoteId is { } targetId)
-            {
-                bool promotedSecondary = _secondaryManifest is not null && _secondaryManifest.Id == targetId;
-                if (promotedSecondary)
-                {
-                    ClearPaneSelection(isSecondary: true);
-                    await SaveSecondaryNoteAsync();
-                    ClearSecondaryPaneState();
-                }
-
-                await OpenNoteByIdAsync(targetId);
-                await SyncSecondaryPaneAfterTabUpdateAsync();
-            }
-            else if (closingSecondary)
-            {
-                await SyncSecondaryPaneAfterTabUpdateAsync();
-            }
-            else
-            {
-                RebuildNoteTabStrip();
-                if (_tabManager.IsSplitEnabled)
-                {
-                    RefreshSecondaryNotePicker();
-                }
-            }
-
-            FocusCanvasDelayed();
+            await OpenNoteByIdCoreAsync(targetId);
+            if (_isClosing) return;
+            await SyncSecondaryPaneAfterTabUpdateCoreAsync();
         }
-        finally
+        else if (closingSecondary)
         {
-            _isSwitchingTab = false;
+            await SyncSecondaryPaneAfterTabUpdateCoreAsync();
+        }
+        else
+        {
+            RebuildNoteTabStrip();
+            if (_tabManager.IsSplitEnabled)
+            {
+                RefreshSecondaryNotePicker();
+            }
+        }
+
+        if (!_isClosing)
+        {
+            FocusCanvasDelayed();
         }
     }
 
@@ -4768,120 +4912,131 @@ public partial class MainWindow : Window
         CloseDismissiblePopups();
         if (_isClosing || _isTogglingSplit) return;
 
-        if (_tabManager.IsSplitEnabled)
-            await DisableSplitViewAsync();
-        else
-            await EnableSplitViewAsync();
+        _isTogglingSplit = true;
+        try
+        {
+            await RunWithTabSplitGateAsync(async () =>
+            {
+                if (_tabManager.IsSplitEnabled)
+                    await DisableSplitViewCoreAsync();
+                else
+                    await EnableSplitViewCoreAsync();
+            });
+        }
+        finally
+        {
+            _isTogglingSplit = false;
+        }
     }
 
     private async void OnCloseSplitClick(object sender, RoutedEventArgs e)
     {
         CloseDismissiblePopups();
-        if (_isClosing || _isTogglingSplit) return;
+        if (_isClosing) return;
 
-        if (_tabManager.IsSplitEnabled)
+        await RunWithTabSplitGateAsync(async () =>
         {
-            await DisableSplitViewAsync();
-        }
+            if (_tabManager.IsSplitEnabled || SecondaryPaneBorder.Visibility == Visibility.Visible)
+            {
+                await DisableSplitViewCoreAsync();
+            }
+        });
     }
 
-    private async Task EnableSplitViewAsync(Guid? preferredSecondaryId = null)
+    private async Task EnableSplitViewCoreAsync(Guid? preferredSecondaryId = null)
     {
-        if (_isClosing || _isTogglingSplit) return;
-        _isTogglingSplit = true;
-        try
+        if (_isClosing) return;
+        if (_tabManager.IsSplitEnabled && _secondaryManifest is not null && SecondaryPaneBorder.Visibility == Visibility.Visible)
+            return;
+
+        long transitionVersion = ++_splitTransitionVersion;
+        Guid? primaryId = _manifest?.Id;
+        Guid? targetId = null;
+
+        if (preferredSecondaryId is { } pref && pref != Guid.Empty && pref != primaryId)
         {
-            Guid? primaryId = _manifest?.Id;
-            Guid? targetId = null;
-
-            if (preferredSecondaryId is { } pref && pref != Guid.Empty && pref != primaryId)
-            {
-                targetId = pref;
-            }
-            else
-            {
-                targetId = _tabManager.Tabs
-                    .Where(t => t.NoteId != Guid.Empty && t.NoteId != primaryId)
-                    .Select(t => (Guid?)t.NoteId)
-                    .FirstOrDefault();
-            }
-
-            targetId ??= _catalogDb.ListNotes()
-                .Where(n => n.Id != Guid.Empty && n.Id != primaryId)
-                .Select(n => (Guid?)n.Id)
+            targetId = pref;
+        }
+        else
+        {
+            targetId = _tabManager.Tabs
+                .Where(t => t.NoteId != Guid.Empty && t.NoteId != primaryId)
+                .Select(t => (Guid?)t.NoteId)
                 .FirstOrDefault();
-
-            targetId ??= await CreateSecondaryFallbackNoteAsync("Ghi chú 2");
-            if (_isClosing || targetId is not { } resolvedId) return;
-
-            _tabManager.EnableSplit(resolvedId);
-            PrimaryCanvasColumn.Width = new GridLength(1, GridUnitType.Star);
-            SecondaryCanvasColumn.Width = new GridLength(1, GridUnitType.Star);
-            SecondaryCanvasColumn.MinWidth = 260;
-            SplitCanvasSplitter.Visibility = Visibility.Visible;
-            SecondaryPaneBorder.Visibility = Visibility.Visible;
-            UpdateSplitFocusVisuals();
-            ButtonMotion.SetIsActive(BtnSplitTab, true);
-
-            SecondaryPaneBorder.UpdateLayout();
-            if (!SecondaryInkHost.IsEngineReady)
-            {
-                await Dispatcher.Yield(DispatcherPriority.Loaded);
-                if (_isClosing) return;
-            }
-
-            await OpenSecondaryNoteByIdAsync(resolvedId);
-            if (_isClosing) return;
-
-            if (SecondaryInkHost.IsEngineReady)
-            {
-                ApplyToolsToHost(SecondaryInkHost);
-                ApplyInteractionSettingsToHost(SecondaryInkHost);
-            }
-
-            FocusCanvasDelayed();
         }
-        finally
+
+        targetId ??= _catalogDb.ListNotes()
+            .Where(n => n.Id != Guid.Empty && n.Id != primaryId)
+            .Select(n => (Guid?)n.Id)
+            .FirstOrDefault();
+
+        targetId ??= await CreateSecondaryFallbackNoteAsync("Ghi chú 2");
+        if (_isClosing || transitionVersion != _splitTransitionVersion || targetId is not { } resolvedId)
+            return;
+        if (resolvedId == Guid.Empty || resolvedId == _manifest?.Id)
+            return;
+
+        if (_tabManager.EnableSplit(resolvedId) is null)
+            return;
+
+        PrimaryCanvasColumn.Width = new GridLength(1, GridUnitType.Star);
+        SecondaryCanvasColumn.Width = new GridLength(1, GridUnitType.Star);
+        SecondaryCanvasColumn.MinWidth = 260;
+        SplitCanvasSplitter.Visibility = Visibility.Visible;
+        SecondaryPaneBorder.Visibility = Visibility.Visible;
+        UpdateSplitFocusVisuals();
+        ButtonMotion.SetIsActive(BtnSplitTab, true);
+
+        SecondaryPaneBorder.UpdateLayout();
+        if (!SecondaryInkHost.IsEngineReady)
         {
-            _isTogglingSplit = false;
+            await Dispatcher.Yield(DispatcherPriority.Loaded);
+            if (_isClosing || transitionVersion != _splitTransitionVersion || !_tabManager.IsSplitEnabled)
+                return;
         }
+
+        await OpenSecondaryNoteByIdCoreAsync(resolvedId);
+        if (_isClosing || transitionVersion != _splitTransitionVersion || !_tabManager.IsSplitEnabled)
+            return;
+
+        if (SecondaryInkHost.IsEngineReady)
+        {
+            ApplyToolsToHost(SecondaryInkHost);
+            ApplyInteractionSettingsToHost(SecondaryInkHost);
+        }
+
+        FocusCanvasDelayed();
     }
 
-    private async Task DisableSplitViewAsync(bool skipSave = false)
+    private async Task DisableSplitViewCoreAsync(bool skipSave = false)
     {
-        if (_isClosing || _isTogglingSplit) return;
-        _isTogglingSplit = true;
-        try
+        if (_isClosing) return;
+        ++_splitTransitionVersion;
+
+        if (!skipSave && _secondaryHasUnsavedChanges)
         {
-            if (!skipSave && _secondaryHasUnsavedChanges)
-            {
-                await SaveSecondaryNoteAsync();
-                if (_isClosing) return;
-            }
-
-            ClearPaneSelection(isSecondary: true);
-            ClearSecondaryPaneState();
-            if (SecondaryInkHost.IsEngineReady)
-            {
-                SecondaryInkHost.ClearLaserStrokes();
-            }
-
-            SecondaryCanvasColumn.MinWidth = 0;
-            SecondaryCanvasColumn.Width = new GridLength(0);
-            PrimaryCanvasColumn.Width = new GridLength(1, GridUnitType.Star);
-            SplitCanvasSplitter.Visibility = Visibility.Collapsed;
-            SecondaryPaneBorder.Visibility = Visibility.Collapsed;
-
-            _tabManager.DisableSplit();
-            UpdateSplitFocusVisuals();
-            ButtonMotion.SetIsActive(BtnSplitTab, false);
-            RebuildNoteTabStrip();
-            FocusCanvasDelayed();
+            await SaveSecondaryNoteAsync();
+            if (_isClosing) return;
         }
-        finally
+
+        ClearPaneSelection(isSecondary: true);
+        ClearSecondaryPaneState();
+        if (SecondaryInkHost.IsEngineReady)
         {
-            _isTogglingSplit = false;
+            SecondaryInkHost.ClearLaserStrokes();
         }
+
+        SecondaryCanvasColumn.MinWidth = 0;
+        SecondaryCanvasColumn.Width = new GridLength(0);
+        PrimaryCanvasColumn.Width = new GridLength(1, GridUnitType.Star);
+        SplitCanvasSplitter.Visibility = Visibility.Collapsed;
+        SecondaryPaneBorder.Visibility = Visibility.Collapsed;
+
+        _tabManager.DisableSplit();
+        UpdateSplitFocusVisuals();
+        ButtonMotion.SetIsActive(BtnSplitTab, false);
+        RebuildNoteTabStrip();
+        FocusCanvasDelayed();
     }
 
     private void ClearSecondaryPaneState()
@@ -4990,27 +5145,23 @@ public partial class MainWindow : Window
     {
         if (_suppressSecondaryPickerEvents || _isClosing || !IsLoaded || !_tabManager.IsSplitEnabled)
             return;
-        if (_isTogglingSplit || _isSwitchingSecondary)
-            return;
         if (SecondaryNotePicker.SelectedItem is not SecondaryNoteChoice choice)
             return;
         if (choice.NoteId == Guid.Empty || choice.NoteId == _manifest?.Id || choice.NoteId == _secondaryManifest?.Id)
             return;
 
-        _isSwitchingSecondary = true;
-        try
+        Guid selectedNoteId = choice.NoteId;
+        await RunWithTabSplitGateAsync(async () =>
         {
-            await OpenSecondaryNoteByIdAsync(choice.NoteId);
+            if (!_tabManager.IsSplitEnabled || selectedNoteId == _manifest?.Id || selectedNoteId == _secondaryManifest?.Id)
+                return;
+
+            await OpenSecondaryNoteByIdCoreAsync(selectedNoteId);
             if (_isClosing) return;
-            _tabManager.EnableSplit(choice.NoteId);
             SetActivePaneTarget(SplitPaneTarget.Secondary);
             RebuildNoteTabStrip();
             FocusCanvasDelayed();
-        }
-        finally
-        {
-            _isSwitchingSecondary = false;
-        }
+        });
     }
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
@@ -5113,19 +5264,14 @@ public partial class MainWindow : Window
                 case Key.Tab:
                     if (_tabManager.Tabs.Count > 1 && !_isSwitchingTab)
                     {
-                        CommitPendingTitleEdit();
-                        Guid? nextTabId = _tabManager.CycleNextTab();
-                        if (nextTabId is { } targetTabId)
-                        {
-                            _ = SwitchToTabAsync(targetTabId);
-                        }
+                        _ = CycleNextTabAsync();
                         return true;
                     }
                     break;
                 case Key.W:
-                    if (_tabManager.Tabs.Count > 1 && !_isSwitchingTab && (_tabManager.ActiveNoteId ?? _manifest?.Id) is { } activeTabId)
+                    if (_tabManager.Tabs.Count > 1)
                     {
-                        _ = CloseTabAsync(activeTabId);
+                        _ = CloseActiveTabAsync();
                         return true;
                     }
                     break;
